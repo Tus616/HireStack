@@ -82,11 +82,4 @@ class SearchTool(BaseTool):
         except Exception as e:
             logger.error(f"SearchTool: DuckDuckGo fallback query failed: {e}")
             
-        # 3. Double Fallback: Mock data if all web searches fail/offline
-        return [
-            {
-                "title": f"{query} - GitHub Profile",
-                "url": f"https://github.com/search?q={query}",
-                "snippet": f"Public profile search results for '{query}' containing relevant open source work."
-            }
-        ]
+        return []

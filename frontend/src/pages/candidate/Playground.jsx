@@ -1,42 +1,103 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, Upload, Loader2, Beaker, ShieldAlert } from 'lucide-react';
 import api from '../../lib/api';
+import { CandidateNavigation } from '../../components/candidate/CandidatePortalComponents';
+import { normalizeResumeEvaluationResult } from '../../lib/resumeEvaluationResult';
+
+const PLAYGROUND_REQUEST_TIMEOUT_MS = 65000;
+
+function evaluationErrorMessage(error) {
+  if (error.code === 'ERR_CANCELED' || error.name === 'CanceledError') {
+    return 'Evaluation took too long. Please retry.';
+  }
+  if (error.code === 'ECONNABORTED') {
+    return 'Evaluation took too long. Please retry.';
+  }
+  const detail = error.response?.data?.detail;
+  if (detail?.message) return detail.message;
+  if (typeof detail === 'string') return detail;
+  return error.message || 'Playground evaluation failed. Please try again.';
+}
 
 export default function Playground() {
   const [customJd, setCustomJd] = useState('');
   const [file, setFile] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [progressText, setProgressText] = useState('');
   const [result, setResult] = useState(null);
+  const [errorMessage, setErrorMessage] = useState('');
+  const inFlightRef = useRef(false);
+  const abortRef = useRef(null);
+  const progressTimersRef = useRef([]);
+  const mountedRef = useRef(true);
+
+  const clearProgressTimers = () => {
+    progressTimersRef.current.forEach((timer) => clearTimeout(timer));
+    progressTimersRef.current = [];
+  };
+
+  useEffect(() => () => {
+    mountedRef.current = false;
+    clearProgressTimers();
+    abortRef.current?.abort();
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!customJd.trim() || !file) return;
+    if (!customJd.trim() || !file || inFlightRef.current) return;
 
+    inFlightRef.current = true;
     setLoading(true);
+    setProgressText('Reading resume');
     setResult(null);
+    setErrorMessage('');
+    clearProgressTimers();
+    progressTimersRef.current = [
+      setTimeout(() => setProgressText('Matching against job description'), 1200),
+      setTimeout(() => setProgressText('Generating score'), 2500),
+    ];
 
     const formData = new FormData();
     formData.append('custom_job_description', customJd);
     formData.append('file', file);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, PLAYGROUND_REQUEST_TIMEOUT_MS);
 
     try {
       const response = await api.post('/api/v1/recruitment/evaluate', formData, {
-        headers: { 'Content-Type': 'multipart/form-data' }
+        headers: { 'Content-Type': 'multipart/form-data' },
+        signal: controller.signal,
+        timeout: PLAYGROUND_REQUEST_TIMEOUT_MS,
       });
-      setResult(response.data);
+      setResult(normalizeResumeEvaluationResult(response.data));
     } catch (error) {
-      console.error('Evaluation failed:', error);
-      alert('Playground evaluation failed. Check console.');
+      if (mountedRef.current && (!controller.signal.aborted || timedOut)) {
+        console.error('Evaluation failed:', error);
+        setErrorMessage(evaluationErrorMessage(error));
+      }
     } finally {
-      setLoading(false);
+      clearTimeout(timeoutId);
+      clearProgressTimers();
+      if (abortRef.current === controller) abortRef.current = null;
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+        setProgressText('');
+      }
     }
   };
 
   return (
     <div className="max-w-4xl mx-auto p-6">
+      <CandidateNavigation />
       <Link to="/candidate" className="inline-flex items-center text-zinc-400 hover:text-white mb-6 transition-colors">
-        <ArrowLeft className="w-4 h-4 mr-2" /> Back
+        <ArrowLeft className="w-4 h-4 mr-2" /> Back to Candidate Dashboard
       </Link>
       
       <div className="glass-card p-8 border-purple-500/20">
@@ -58,13 +119,24 @@ export default function Playground() {
         
         {!result ? (
           <form onSubmit={handleSubmit} className="space-y-6">
+            {errorMessage && (
+              <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+                <p>{errorMessage}</p>
+                <button type="submit" className="mt-3 rounded-md border border-red-400/40 px-3 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/10">
+                  Retry
+                </button>
+              </div>
+            )}
             <div>
               <label className="block text-sm font-medium text-zinc-300 mb-2">Paste a Job Description</label>
               <textarea
                 required
                 rows={6}
                 value={customJd}
-                onChange={e => setCustomJd(e.target.value)}
+                onChange={e => {
+                  setCustomJd(e.target.value);
+                  setErrorMessage('');
+                }}
                 className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-purple-500 transition-colors"
                 placeholder="Paste the requirements or description of a job you want to test your resume against..."
               />
@@ -77,7 +149,10 @@ export default function Playground() {
                   required
                   type="file"
                   accept="application/pdf"
-                  onChange={e => setFile(e.target.files[0])}
+                  onChange={e => {
+                    setFile(e.target.files[0]);
+                    setErrorMessage('');
+                  }}
                   className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
                 />
                 <Upload className="w-10 h-10 text-zinc-500 mx-auto mb-3" />
@@ -99,6 +174,7 @@ export default function Playground() {
                   'Test Resume Score'
                 )}
               </button>
+              {loading && progressText && <p className="mt-3 text-center text-sm text-zinc-400">{progressText}</p>}
             </div>
           </form>
         ) : (
@@ -110,13 +186,13 @@ export default function Playground() {
                 <div className="text-center p-6 bg-zinc-950/80 rounded-xl border border-zinc-800 shadow-inner">
                   <p className="text-zinc-400 mb-2 font-medium tracking-wide uppercase text-sm">Match Tier</p>
                   <p className="text-3xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-purple-400 to-pink-400">
-                    {result.ranking?.rank_tier || 'N/A'}
+                    {result.matchTier}
                   </p>
                 </div>
                 <div className="text-center p-6 bg-zinc-950/80 rounded-xl border border-zinc-800 shadow-inner">
                   <p className="text-zinc-400 mb-2 font-medium tracking-wide uppercase text-sm">Final Score</p>
                   <p className="text-5xl font-black text-purple-400 drop-shadow-md">
-                    {result.ranking?.final_score ? Math.round(result.ranking.final_score) : 0}
+                    {Math.round(result.score)}
                     <span className="text-2xl text-zinc-600 font-bold ml-1">/100</span>
                   </p>
                 </div>
@@ -125,8 +201,15 @@ export default function Playground() {
               <div className="space-y-4">
                 <h3 className="text-lg font-semibold text-white">AI Feedback</h3>
                 <div className="text-zinc-300 bg-zinc-950 p-6 rounded-lg leading-relaxed border border-zinc-800 whitespace-pre-wrap">
-                  {result.ranking?.reason || result.reason}
+                  {result.feedback}
                 </div>
+                {(result.strengths.length > 0 || result.missingKeywords.length > 0 || result.recommendations.length > 0) && (
+                  <div className="grid gap-4 md:grid-cols-3">
+                    {result.strengths.length > 0 && <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4 text-sm text-zinc-300"><p className="mb-2 font-semibold text-white">Strengths</p>{result.strengths.join(', ')}</div>}
+                    {result.missingKeywords.length > 0 && <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4 text-sm text-zinc-300"><p className="mb-2 font-semibold text-white">Missing Keywords</p>{result.missingKeywords.join(', ')}</div>}
+                    {result.recommendations.length > 0 && <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4 text-sm text-zinc-300"><p className="mb-2 font-semibold text-white">Recommendations</p>{result.recommendations.join(', ')}</div>}
+                  </div>
+                )}
               </div>
             </div>
             
@@ -135,6 +218,7 @@ export default function Playground() {
                 onClick={() => {
                   setResult(null);
                   setFile(null);
+                  setErrorMessage('');
                 }}
                 className="bg-zinc-800 hover:bg-zinc-700 text-white px-8 py-3 rounded-lg font-medium transition-colors"
               >

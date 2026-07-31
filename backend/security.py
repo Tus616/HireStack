@@ -34,10 +34,16 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
 from fastapi.security import OAuth2PasswordBearer
 from fastapi import Depends, HTTPException, status
 from jwt.exceptions import PyJWTError
+from backend.dependencies import get_authenticated_user, get_hr_user
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
 async def get_current_user(token: str = Depends(oauth2_scheme)):
+    if not settings.ALLOW_LEGACY_DEMO_AUTH:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Legacy demo authentication is disabled.",
+        )
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
@@ -60,3 +66,8 @@ async def get_current_hr_user(current_user: dict = Depends(get_current_user)):
             detail="Insufficient permissions. HR access required."
         )
     return current_user
+
+
+# Firebase-authenticated dependencies used by the migrated API surface.
+get_current_firebase_user = get_authenticated_user
+get_current_firebase_hr_user = get_hr_user

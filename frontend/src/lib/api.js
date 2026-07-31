@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { auth } from './firebase';
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8000',
@@ -7,31 +8,40 @@ const api = axios.create({
   },
 });
 
-// Interceptor to automatically add Bearer token to requests
 api.interceptors.request.use(async (config) => {
-  let token = localStorage.getItem('access_token');
-  
-  if (!token) {
-    // Let the request fail with 401 if no token, 
-    // or we could redirect to /login here.
-    // For now, we will let the components handle redirect or use a response interceptor.
-  }
-
+  const token = auth?.currentUser ? await auth.currentUser.getIdToken() : null;
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
 });
 
-// Add response interceptor to handle 401/403
 api.interceptors.response.use(
   (response) => response,
-  (error) => {
-    if (error.response && (error.response.status === 401 || error.response.status === 403)) {
-      // Clear token and redirect to login
-      localStorage.removeItem('access_token');
-      localStorage.removeItem('user_role');
-      window.location.href = '/login';
+  async (error) => {
+    const originalRequest = error.config;
+    if (error.response?.status === 401 && auth?.currentUser && originalRequest && !originalRequest._tokenRetry) {
+      originalRequest._tokenRetry = true;
+      const token = await auth.currentUser.getIdToken(true);
+      originalRequest.headers.Authorization = `Bearer ${token}`;
+      return api(originalRequest);
+    }
+    const authPage = ['/login', '/hr/login', '/hr/signup'].includes(window.location.pathname);
+    if (error.response && (error.response.status === 401 || error.response.status === 403) && !authPage) {
+      window.location.href = window.location.pathname.startsWith('/hr') ? '/hr/login' : '/login';
+    }
+    if (error.response?.status === 503) {
+      const detail = error.response.data?.detail;
+      const code = typeof detail === 'object' && detail !== null ? detail.code : undefined;
+      const message = typeof detail === 'string' ? detail : detail?.message;
+      const databaseBacked = code === 'DATABASE_UNAVAILABLE'
+        || /database|persistence/i.test(message || '');
+      if (databaseBacked) {
+        error.response.data.detail = {
+          code: 'DATABASE_UNAVAILABLE',
+          message: 'Database temporarily unavailable',
+        };
+      }
     }
     return Promise.reject(error);
   }

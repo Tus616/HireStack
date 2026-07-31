@@ -47,7 +47,10 @@ class DriveTool(BaseTool):
                 res.raise_for_status()
                 
                 content_type = res.headers.get("Content-Type", "application/octet-stream")
-                content_length = int(res.headers.get("Content-Length", "1048576"))
+                try:
+                    content_length = int(res.headers.get("Content-Length", "0"))
+                except (TypeError, ValueError):
+                    content_length = 0
                 content_disposition = res.headers.get("Content-Disposition", "")
                 
                 filename = "downloaded_file"

@@ -40,7 +40,7 @@ export default function CreateJob() {
         <ArrowLeft className="w-4 h-4 mr-2" /> Back to Dashboard
       </Link>
       
-      <div className="glass-card p-8">
+      <div className="hr-hover-surface glass-card p-8">
         <h1 className="text-3xl font-bold mb-8">Create Job Posting</h1>
         
         <form onSubmit={handleSubmit} className="space-y-6">
@@ -109,7 +109,7 @@ export default function CreateJob() {
             <button
               type="submit"
               disabled={loading}
-              className="w-full bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white px-6 py-4 rounded-lg font-medium inline-flex items-center justify-center transition-colors shadow-lg shadow-brand-500/20"
+              className="interactive-surface w-full bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white px-6 py-4 rounded-lg border border-transparent font-medium inline-flex items-center justify-center shadow-lg shadow-brand-500/20"
             >
               {loading ? (
                 <Loader2 className="w-5 h-5 animate-spin" />

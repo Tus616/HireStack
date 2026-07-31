@@ -52,7 +52,7 @@ export default function AgentChat() {
         <ArrowLeft className="w-4 h-4 mr-2" /> Back to Leaderboard
       </Link>
       
-      <div className="glass-card flex-grow flex flex-col overflow-hidden">
+      <div className="hr-hover-surface glass-card flex-grow flex flex-col overflow-hidden">
         <div className="p-4 border-b border-zinc-800 bg-zinc-900/50 flex flex-col">
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-semibold flex items-center">
@@ -62,7 +62,7 @@ export default function AgentChat() {
             {messages.length > 0 && (
               <button 
                 onClick={() => setMessages([])} 
-                className="text-sm flex items-center px-3 py-1.5 rounded-lg bg-zinc-800/50 text-zinc-400 hover:text-red-400 hover:bg-red-500/10 transition-colors border border-transparent hover:border-red-500/20"
+                className="interactive-surface text-sm flex items-center px-3 py-1.5 rounded-lg bg-zinc-800/50 text-zinc-400 hover:text-red-400 hover:bg-red-500/10 border border-transparent hover:border-red-500/20"
                 title="Clear Chat History"
               >
                 <Trash2 className="w-4 h-4 mr-1.5" />
@@ -119,7 +119,7 @@ export default function AgentChat() {
             <button
               type="submit"
               disabled={loading || !input.trim()}
-              className="bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white px-6 py-3 rounded-xl font-medium flex items-center justify-center transition-colors"
+              className="interactive-surface bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white px-6 py-3 rounded-xl border border-transparent font-medium flex items-center justify-center"
             >
               <Send className="w-5 h-5" />
             </button>

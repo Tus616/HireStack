@@ -61,9 +61,10 @@ class CertificateTool(BaseTool):
         return {
             "certification_id": cert_id,
             "provider": provider,
-            "validation_status": "valid",
-            "issue_date": "2025-06-12",
-            "expiration_date": "2028-06-12",
-            "certified_name": certified_name or "Jane Doe",
-            "note": "Validated via local registry structure matching."
+            "verification_url": verification_url,
+            "validation_status": "unverified",
+            "page_verified": False,
+            "name_match": False if certified_name else None,
+            "id_match": False if cert_id else None,
+            "error": "No verification URL was provided; certificate was not checked against a real source."
         }

@@ -1,10 +1,45 @@
 import logging
 import asyncio
+import json
+import re
 from typing import List, Dict, Any, Optional, Type
 from pydantic import BaseModel
 from backend.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def extract_structured_json_payload(text: str) -> str:
+    """
+    Accept raw JSON, markdown-fenced JSON, or a nested output/result/data wrapper.
+    Returns a JSON string suitable for Pydantic model validation.
+    """
+    if not isinstance(text, str):
+        return json.dumps(text)
+    clean = text.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", clean, re.IGNORECASE | re.DOTALL)
+    if fence:
+        clean = fence.group(1).strip()
+    try:
+        parsed = json.loads(clean)
+    except json.JSONDecodeError:
+        start = clean.find("{")
+        end = clean.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise
+        parsed = json.loads(clean[start:end + 1])
+    while isinstance(parsed, dict):
+        for key in ("output", "result", "data"):
+            value = parsed.get(key)
+            if isinstance(value, str):
+                parsed = json.loads(extract_structured_json_payload(value))
+                break
+            if isinstance(value, dict):
+                parsed = value
+                break
+        else:
+            break
+    return json.dumps(parsed)
 
 class LLMProviderError(Exception):
     """Base exception for LLM provider errors."""
@@ -46,7 +81,7 @@ class GeminiProvider(BaseLLMProvider):
                 import google.generativeai as genai
                 genai.configure(api_key=self.api_key)
                 self.client = genai.GenerativeModel(self.model_name)
-                logger.info(f"Initialized GeminiProvider using key prefix: {self.api_key[:5]}...")
+                logger.info("Initialized GeminiProvider.")
             except Exception as e:
                 logger.error(f"Failed to initialize google-generativeai client: {e}")
         else:
@@ -103,7 +138,7 @@ class GeminiProvider(BaseLLMProvider):
                 return model.generate_content(modified_prompt, generation_config=generation_config)
                 
             response = await asyncio.to_thread(_call)
-            return response_model.model_validate_json(response.text)
+            return response_model.model_validate_json(extract_structured_json_payload(response.text))
         except Exception as e:
             err_str = str(e).lower()
             if "quota" in err_str or "429" in err_str or "rate limit" in err_str:
@@ -179,7 +214,7 @@ class GroqProvider(BaseLLMProvider):
                 return completion.choices[0].message.content
                 
             res_text = await asyncio.to_thread(_call)
-            return response_model.model_validate_json(res_text)
+            return response_model.model_validate_json(extract_structured_json_payload(res_text))
         except Exception as e:
             raise LLMProviderError(f"Groq structured generation failed: {e}")
 
@@ -218,8 +253,9 @@ class ProviderManager:
         2. Exponential backoff and retry.
         3. Switching to Groq provider if all Gemini keys fail.
         """
-        max_retries_per_key = 3
+        max_retries_per_key = max(1, settings.LLM_MAX_RETRIES_PER_PROVIDER)
         backoff_factor = 2.0
+        provider_timeout = max(float(settings.LLM_PROVIDER_TIMEOUT_SECONDS), 0.05)
         
         # 1. Try Gemini providers sequentially
         for provider_idx in range(len(self.providers)):
@@ -228,9 +264,9 @@ class ProviderManager:
                 try:
                     # Execute call dynamically (generate or generate_structured)
                     if call_type == "text":
-                        return await current_provider.generate(*args, **kwargs)
+                        return await asyncio.wait_for(current_provider.generate(*args, **kwargs), timeout=provider_timeout)
                     elif call_type == "structured":
-                        return await current_provider.generate_structured(*args, **kwargs)
+                        return await asyncio.wait_for(current_provider.generate_structured(*args, **kwargs), timeout=provider_timeout)
                 except QuotaExceededError as e:
                     logger.warning(f"Quota exceeded on Gemini key index {self.current_key_index}: {e}. Rotating key.")
                     self.rotate_key()
@@ -238,7 +274,8 @@ class ProviderManager:
                 except Exception as e:
                     wait_time = backoff_factor ** attempt
                     logger.warning(f"Error on Gemini key index {self.current_key_index} (Attempt {attempt+1}/{max_retries_per_key}): {e}. Retrying in {wait_time}s...")
-                    await asyncio.sleep(wait_time)
+                    if attempt < max_retries_per_key - 1:
+                        await asyncio.sleep(min(wait_time, 1.0))
             
             # If we've exhausted retries on the current key and did not break due to quota, rotate for next provider iteration
             self.rotate_key()
@@ -249,13 +286,14 @@ class ProviderManager:
             for attempt in range(max_retries_per_key):
                 try:
                     if call_type == "text":
-                        return await self.fallback_provider.generate(*args, **kwargs)
+                        return await asyncio.wait_for(self.fallback_provider.generate(*args, **kwargs), timeout=provider_timeout)
                     elif call_type == "structured":
-                        return await self.fallback_provider.generate_structured(*args, **kwargs)
+                        return await asyncio.wait_for(self.fallback_provider.generate_structured(*args, **kwargs), timeout=provider_timeout)
                 except Exception as e:
                     wait_time = backoff_factor ** attempt
                     logger.warning(f"Groq fallback attempt {attempt+1}/{max_retries_per_key} failed: {e}. Retrying in {wait_time}s...")
-                    await asyncio.sleep(wait_time)
+                    if attempt < max_retries_per_key - 1:
+                        await asyncio.sleep(min(wait_time, 1.0))
         
         raise LLMProviderError("All LLM Providers (Gemini and Groq fallback) failed to generate response.")
 

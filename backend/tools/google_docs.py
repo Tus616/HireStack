@@ -3,6 +3,7 @@ import logging
 from typing import Any, Dict
 import httpx
 from backend.tools.base import BaseTool
+from backend.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,14 @@ class GoogleDocsWriterTool(BaseTool):
         """
         import asyncio
         logger.info(f"GoogleDocsWriterTool generating report for {candidate_name}")
+
+        if not settings.ENABLE_EXTERNAL_TOOL_WRITES:
+            logger.info("GoogleDocsWriterTool skipped because ENABLE_EXTERNAL_TOOL_WRITES is false.")
+            return {
+                "success": False,
+                "status": "skipped",
+                "error": "Google Docs writes are disabled by ENABLE_EXTERNAL_TOOL_WRITES."
+            }
         
         try:
             from backend.tools.email import _build_google_services
@@ -117,4 +126,3 @@ class GoogleDocsWriterTool(BaseTool):
                 "success": False,
                 "error": str(e)
             }
-

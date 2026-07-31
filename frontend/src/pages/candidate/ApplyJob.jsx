@@ -1,107 +1,203 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
-import { ArrowLeft, Upload, Loader2, CheckCircle2 } from 'lucide-react';
-import api from '../../lib/api';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ArrowLeft, Upload, Loader2, CheckCircle2, RefreshCw, AlertCircle, Eye } from 'lucide-react';
+import { CandidateNavigation } from '../../components/candidate/CandidatePortalComponents';
+import { getCandidateOpenJobs, submitCandidateApplication } from '../../lib/candidateJobsApi';
+import { candidateRecruitmentApi } from '../../lib/candidateRecruitmentApi';
+
+const MAX_RESUME_BYTES = 5 * 1024 * 1024;
+
+function getJobId(job) {
+  return job?.id || job?._id || job?.job_id || '';
+}
+
+function jobLabel(job) {
+  const details = [job?.company, job?.location, job?.employment_type].filter(Boolean).join(' - ');
+  return details ? `${job.title} - ${details}` : job.title;
+}
+
+function validateResume(file) {
+  if (!file) return '';
+  if (file.type && file.type !== 'application/pdf') {
+    return 'Please upload a PDF resume.';
+  }
+  if (!file.name?.toLowerCase().endsWith('.pdf')) {
+    return 'Please upload a PDF resume.';
+  }
+  if (file.size > MAX_RESUME_BYTES) {
+    return 'Please upload a PDF smaller than 5MB.';
+  }
+  return '';
+}
 
 export default function ApplyJob() {
-  const navigate = useNavigate();
   const [jobs, setJobs] = useState([]);
-  const [selectedJob, setSelectedJob] = useState('');
+  const [selectedJobId, setSelectedJobId] = useState('');
   const [file, setFile] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [jobsLoading, setJobsLoading] = useState(true);
+  const [jobsError, setJobsError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState(null);
+  const [formError, setFormError] = useState('');
 
-  useEffect(() => {
-    const fetchJobs = async () => {
-      try {
-        const response = await api.get('/api/v1/jobs');
-        setJobs(Array.isArray(response.data) ? response.data : []);
-      } catch (error) {
-        console.error('Failed to fetch jobs:', error);
-        setJobs([]);
-      }
-    };
-    fetchJobs();
+  const selectedJob = useMemo(
+    () => jobs.find(job => getJobId(job) === selectedJobId),
+    [jobs, selectedJobId]
+  );
+  const fileError = validateResume(file);
+  const canSubmit = Boolean(selectedJob && file && !fileError && !submitting && !jobsLoading);
+
+  const loadJobs = useCallback(async (signal) => {
+    setJobsLoading(true);
+    setJobsError('');
+    try {
+      const openJobs = await getCandidateOpenJobs({ signal });
+      setJobs(openJobs);
+      setSelectedJobId(current => (
+        openJobs.some(job => getJobId(job) === current) ? current : ''
+      ));
+    } catch (error) {
+      if (error.name === 'AbortError' || signal?.aborted) return;
+      setJobs([]);
+      setSelectedJobId('');
+      setJobsError(error.message || 'Unable to load open roles right now.');
+    } finally {
+      if (!signal?.aborted) setJobsLoading(false);
+    }
   }, []);
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (!selectedJob || !file) return;
+  useEffect(() => {
+    const controller = new AbortController();
+    loadJobs(controller.signal);
+    return () => controller.abort();
+  }, [loadJobs]);
 
-    setLoading(true);
+  const handleFileChange = (event) => {
+    const nextFile = event.target.files?.[0] || null;
+    setFile(nextFile);
+    setFormError('');
+  };
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    if (!canSubmit) {
+      setFormError(fileError || 'Select an open role and upload your PDF resume.');
+      return;
+    }
+
+    setSubmitting(true);
     setResult(null);
-
-    const formData = new FormData();
-    formData.append('job_id', selectedJob);
-    formData.append('file', file);
+    setFormError('');
 
     try {
-      const response = await api.post('/api/v1/recruitment/evaluate', formData, {
-        headers: { 'Content-Type': 'multipart/form-data' }
-      });
-      setResult(response.data);
+      const response = await submitCandidateApplication({ jobId: selectedJobId, file });
+      setResult(response);
     } catch (error) {
-      console.error('Evaluation failed:', error);
-      alert('Application failed. Check console for details.');
+      setFormError(error.message || 'Application failed. Please try again.');
+      if (error.status === 404 || error.status === 409) {
+        loadJobs();
+      }
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
   return (
-    <div className="max-w-3xl mx-auto p-6">
-      <Link to="/candidate" className="inline-flex items-center text-zinc-400 hover:text-white mb-6 transition-colors">
-        <ArrowLeft className="w-4 h-4 mr-2" /> Back
+    <div className="candidate-page mx-auto">
+      <CandidateNavigation />
+      <Link to="/candidate" className="mb-6 inline-flex items-center text-zinc-400 transition-colors hover:text-white">
+        <ArrowLeft className="mr-2 h-4 w-4" /> Back to Candidate Dashboard
       </Link>
-      
-      <div className="glass-card p-8">
-        <h1 className="text-3xl font-bold mb-8">Official Job Application</h1>
-        
+
+      <div className="glass-card p-6 sm:p-8">
+        <h1 className="mb-8 text-3xl font-bold">Official Job Application</h1>
+
         {!result ? (
           <form onSubmit={handleSubmit} className="space-y-6">
+            {(formError || fileError) && (
+              <div className="flex items-start gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{formError || fileError}</span>
+              </div>
+            )}
+
             <div>
-              <label className="block text-sm font-medium text-zinc-300 mb-2">Select a Job</label>
+              <div className="mb-2 flex items-center justify-between gap-3">
+                <label htmlFor="candidate-job-select" className="block text-sm font-medium text-zinc-300">
+                  Select a Job
+                </label>
+                {jobsError && (
+                  <button
+                    type="button"
+                    onClick={() => loadJobs()}
+                    className="inline-flex items-center gap-2 rounded-md border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-brand-500 hover:text-white"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" /> Retry
+                  </button>
+                )}
+              </div>
+
               <select
+                id="candidate-job-select"
                 required
-                value={selectedJob}
-                onChange={e => setSelectedJob(e.target.value)}
-                className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-brand-500 transition-colors"
+                value={selectedJobId}
+                onChange={event => {
+                  setSelectedJobId(event.target.value);
+                  setFormError('');
+                }}
+                disabled={jobsLoading || submitting || jobs.length === 0}
+                className="candidate-job-select w-full rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-3 text-white transition-colors focus:border-brand-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-70"
               >
-                <option value="" disabled>-- Choose an open role --</option>
-                {jobs.map(job => (
-                  <option key={job.id || job._id} value={job.id || job._id}>
-                    {job.title}
-                  </option>
-                ))}
+                <option value="" disabled>
+                  {jobsLoading ? 'Loading open roles...' : jobs.length ? '-- Choose an open role --' : 'No open roles available'}
+                </option>
+                {jobs.map(job => {
+                  const jobId = getJobId(job);
+                  if (!jobId) return null;
+                  return (
+                    <option key={jobId} value={jobId}>
+                      {jobLabel(job)}
+                    </option>
+                  );
+                })}
               </select>
+
+              {jobsError && (
+                <p className="mt-2 text-sm text-red-300">{jobsError}</p>
+              )}
+              {!jobsLoading && !jobsError && jobs.length === 0 && (
+                <p className="mt-2 text-sm text-zinc-400">
+                  No open roles are available right now.
+                </p>
+              )}
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-zinc-300 mb-2">Upload Resume (PDF)</label>
-              <div className="border-2 border-dashed border-zinc-700 rounded-xl p-8 text-center hover:border-brand-500 transition-colors bg-zinc-900/50 cursor-pointer relative">
+              <label className="mb-2 block text-sm font-medium text-zinc-300">Upload Resume (PDF)</label>
+              <div className="relative cursor-pointer rounded-xl border-2 border-dashed border-zinc-700 bg-zinc-900/50 p-8 text-center transition-colors hover:border-brand-500">
                 <input
                   required
                   type="file"
-                  accept="application/pdf"
-                  onChange={e => setFile(e.target.files[0])}
-                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                  accept="application/pdf,.pdf"
+                  onChange={handleFileChange}
+                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
                 />
-                <Upload className="w-10 h-10 text-zinc-500 mx-auto mb-3" />
-                <p className="text-zinc-300 font-medium">
-                  {file ? file.name : "Click or drag to upload your PDF resume"}
+                <Upload className="mx-auto mb-3 h-10 w-10 text-zinc-500" />
+                <p className="font-medium text-zinc-300">
+                  {file ? file.name : 'Click or drag to upload your PDF resume'}
                 </p>
-                <p className="text-xs text-zinc-500 mt-1">Maximum file size: 5MB</p>
+                <p className="mt-1 text-xs text-zinc-500">Maximum file size: 5MB</p>
               </div>
             </div>
 
             <div className="pt-4">
               <button
                 type="submit"
-                disabled={loading || !selectedJob || !file}
-                className="w-full bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white px-6 py-4 rounded-lg font-medium inline-flex items-center justify-center transition-colors shadow-lg shadow-brand-500/20"
+                disabled={!canSubmit}
+                className="inline-flex w-full items-center justify-center rounded-lg bg-brand-500 px-6 py-4 font-medium text-white shadow-lg shadow-brand-500/20 transition-colors hover:bg-brand-600 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {loading ? (
-                  <><Loader2 className="w-5 h-5 animate-spin mr-2" /> Processing Application & Evaluation...</>
+                {submitting ? (
+                  <><Loader2 className="mr-2 h-5 w-5 animate-spin" /> Processing Application & Evaluation...</>
                 ) : (
                   'Submit Application'
                 )}
@@ -109,44 +205,74 @@ export default function ApplyJob() {
             </div>
           </form>
         ) : (
-          <div className="text-center py-8">
-            <div className="w-20 h-20 bg-brand-500/20 rounded-full flex items-center justify-center mx-auto mb-6">
-              <CheckCircle2 className="w-10 h-10 text-brand-400" />
+          <div className="py-8 text-center">
+            <div className="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-full bg-brand-500/20">
+              <CheckCircle2 className="h-10 w-10 text-brand-400" />
             </div>
-            <h2 className="text-3xl font-bold mb-4">Application Submitted!</h2>
-            <p className="text-zinc-400 mb-8 max-w-md mx-auto">
-              Your resume has been successfully parsed and evaluated by our AI agent.
+            <h2 className="mb-4 text-3xl font-bold">Application submitted successfully</h2>
+            <p className="mx-auto mb-8 max-w-md text-zinc-400">
+              Your submitted resume snapshot is now attached to this application.
             </p>
-            
-            <div className="bg-zinc-900/80 rounded-xl p-6 max-w-md mx-auto text-left mb-8 border border-zinc-800">
-              <h3 className="text-lg font-semibold mb-4 text-brand-400">Your Initial AI Score</h3>
-              <div className="flex justify-between items-center mb-2">
+
+            <div className="mx-auto mb-8 max-w-md rounded-xl border border-zinc-800 bg-zinc-900/80 p-6 text-left">
+              <h3 className="mb-4 text-lg font-semibold text-brand-400">Submission Summary</h3>
+              <div className="mb-2 flex items-center justify-between gap-4">
+                <span className="text-zinc-400">Candidate:</span>
+                <span className="truncate font-medium text-white">{result.application?.candidate_name || result.candidate?.name || 'Candidate'}</span>
+              </div>
+              <div className="mb-2 flex items-center justify-between gap-4">
+                <span className="text-zinc-400">Email:</span>
+                <span className="truncate font-medium text-white">{result.application?.candidate_email || result.candidate?.email || 'N/A'}</span>
+              </div>
+              <div className="mb-2 flex items-center justify-between gap-4">
+                <span className="text-zinc-400">Job:</span>
+                <span className="truncate font-medium text-white">{result.application?.job_title || selectedJob?.title || 'Selected role'}</span>
+              </div>
+              <div className="mb-4 flex items-center justify-between gap-4">
+                <span className="text-zinc-400">Resume:</span>
+                <span className="truncate font-medium text-white">{result.application?.resume_filename || file?.name || 'Submitted PDF'}</span>
+              </div>
+              <div className="mb-2 flex items-center justify-between">
                 <span className="text-zinc-400">Rank Tier:</span>
                 <span className="font-medium text-white">{result.ranking?.rank_tier || 'N/A'}</span>
               </div>
-              <div className="flex justify-between items-center mb-4">
+              <div className="mb-4 flex items-center justify-between">
                 <span className="text-zinc-400">Final Score:</span>
-                <span className="font-bold text-3xl text-brand-400 drop-shadow-sm">
+                <span className="text-3xl font-bold text-brand-400 drop-shadow-sm">
                   {result.ranking?.final_score ? Math.round(result.ranking.final_score) : 0}
                   <span className="text-lg text-zinc-600">/100</span>
                 </span>
               </div>
-              <div className="text-sm text-zinc-400 mt-4 p-3 bg-zinc-950 rounded-lg">
-                <p className="font-medium text-zinc-300 mb-1">Feedback:</p>
+              <div className="mt-4 rounded-lg bg-zinc-950 p-3 text-sm text-zinc-400">
+                <p className="mb-1 font-medium text-zinc-300">Feedback:</p>
                 {result.ranking?.reason || result.reason}
               </div>
             </div>
-            
-            <button
-              onClick={() => {
-                setResult(null);
-                setFile(null);
-                setSelectedJob('');
-              }}
-              className="bg-zinc-800 hover:bg-zinc-700 text-white px-6 py-3 rounded-lg font-medium transition-colors"
-            >
-              Apply to Another Job
-            </button>
+
+            <div className="flex flex-wrap justify-center gap-3">
+              <Link to="/candidate/applications" className="rounded-lg bg-brand-500 px-5 py-3 font-medium text-white transition-colors hover:bg-brand-600">View My Applications</Link>
+              {result.application?.id && (
+                <button
+                  type="button"
+                  onClick={() => candidateRecruitmentApi.viewApplicationResume(result.application.id, result.application.resume_filename)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 px-5 py-3 font-medium text-zinc-200 transition-colors hover:border-brand-500"
+                >
+                  <Eye className="h-4 w-4" /> View Submitted Resume
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setResult(null);
+                  setFile(null);
+                  setSelectedJobId('');
+                  setFormError('');
+                }}
+                className="rounded-lg bg-zinc-800 px-5 py-3 font-medium text-white transition-colors hover:bg-zinc-700"
+              >
+                Back to Jobs
+              </button>
+            </div>
           </div>
         )}
       </div>

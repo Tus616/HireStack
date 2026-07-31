@@ -10,7 +10,7 @@ from backend.config import settings
 logger = logging.getLogger(__name__)
 
 
-def _build_google_services():
+def _build_google_services(allow_interactive: bool = False):
     """
     Builds and returns authenticated Gmail, Docs, and Drive API service objects.
     """
@@ -49,6 +49,8 @@ def _build_google_services():
                 raise FileNotFoundError(
                     f"Google credentials file not found at '{credentials_path}'. "
                 )
+            if not allow_interactive:
+                raise RuntimeError("Google OAuth token is missing or invalid. Run OAuth setup outside the API server.")
             logger.info("No valid Google token found (or scopes changed). Starting OAuth2 authorization flow...")
             flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), SCOPES)
             creds = flow.run_local_server(port=0)
@@ -98,24 +100,27 @@ class EmailTool(BaseTool):
         logger.info(f"EmailTool sending message to: {to_email}")
         from_email = settings.GMAIL_SENDER_EMAIL
 
+        if not settings.ENABLE_EXTERNAL_TOOL_WRITES:
+            logger.info("EmailTool skipped because ENABLE_EXTERNAL_TOOL_WRITES is false.")
+            return {
+                "to": to_email,
+                "subject": subject,
+                "sent_status": "skipped",
+                "message": "Email sending is disabled by ENABLE_EXTERNAL_TOOL_WRITES."
+            }
+
         # Check if credentials file exists before attempting
         from backend.config import BASE_DIR
         credentials_path = BASE_DIR / settings.GMAIL_CREDENTIALS_FILE
         if not credentials_path.exists():
             logger.warning(
-                f"Gmail credentials.json not found. MOCK EMAIL LOGGED BELOW:\n"
-                f"--------------------------------------------------\n"
-                f"TO: {to_email}\n"
-                f"FROM: {from_email}\n"
-                f"SUBJECT: {subject}\n"
-                f"BODY:\n{body}\n"
-                f"--------------------------------------------------"
+                f"Gmail credentials.json not found. Email was not sent to {to_email}."
             )
             return {
                 "to": to_email,
                 "subject": subject,
-                "sent_status": "mocked_logged",
-                "message": "Email logged because credentials.json is not configured."
+                "sent_status": "failed",
+                "error": "Gmail credentials file is not configured."
             }
 
         try:

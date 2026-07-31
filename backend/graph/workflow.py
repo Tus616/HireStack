@@ -48,6 +48,10 @@ async def supervisor_node(state: GraphState) -> Dict[str, Any]:
     if state.get("errors") and not state.get("candidate"):
         logger.error("Supervisor halted workflow due to critical initialization errors.")
         return {"next_action": "__end__"}
+
+    if state.get("ranking"):
+        logger.info("Supervisor ending workflow because ranking is already available.")
+        return {"next_action": "__end__"}
         
     try:
         from backend.models import SupervisorDecision
@@ -77,7 +81,6 @@ async def supervisor_node(state: GraphState) -> Dict[str, Any]:
         if state.get("evidence") is None: return {"next_action": "tools"}
         if not state.get("technical_evaluation"): return {"next_action": "evaluate"}
         if not state.get("ranking"): return {"next_action": "consensus"}
-        if not state.get("report_url"): return {"next_action": "report_generator"}
         return {"next_action": "__end__"}
 
 
@@ -564,6 +567,27 @@ async def evaluators_fan_out_node(state: GraphState) -> Dict[str, Any]:
     merged.update(match_result)
     return merged
 
+
+async def ensure_scored_state(state: GraphState) -> GraphState:
+    """
+    Completes the existing evaluation path when the dynamic supervisor stops before consensus.
+    This does not invent scores; it reuses evidence, evaluator, and consensus nodes.
+    """
+    next_state = dict(state)
+    if not next_state.get("candidate"):
+        return next_state
+    if next_state.get("evidence") is None:
+        next_state.update(await evidence_builder_node(next_state))
+    if not (
+        next_state.get("technical_evaluation")
+        and next_state.get("verification_evaluation")
+        and next_state.get("job_match_evaluation")
+    ):
+        next_state.update(await evaluators_fan_out_node(next_state))
+    if not next_state.get("ranking"):
+        next_state.update(await consensus_node(next_state))
+    return next_state
+
 # Initialize the StateGraph
 workflow = StateGraph(GraphState)
 
@@ -605,9 +629,9 @@ workflow.add_edge("resume_intelligence", "supervisor")
 workflow.add_edge("tool_router", "evidence_builder")
 workflow.add_edge("evidence_builder", "supervisor")
 
-# Evaluation: evaluators_fan_out -> consensus -> report_generator -> email_sender -> supervisor
+# Evaluation: evaluators_fan_out -> consensus -> end
 workflow.add_edge("evaluators_fan_out", "consensus")
-workflow.add_edge("consensus", "report_generator")
+workflow.add_edge("consensus", END)
 workflow.add_edge("report_generator", "email_sender")
 workflow.add_edge("email_sender", "supervisor")
 

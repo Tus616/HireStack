@@ -60,7 +60,8 @@ class GitHubTool(BaseTool):
                     "name": profile_data.get("name") or username,
                     "stars_count": stars_count,
                     "repositories": repositories[:5],
-                    "total_commits_last_year": 120, # estimated default for public verification
+                    "total_commits_last_year": None,
+                    "commit_activity_verified": False,
                     "authentic_activity": True,
                     "followers": profile_data.get("followers", 0),
                     "public_repos": profile_data.get("public_repos", 0),
@@ -73,7 +74,8 @@ class GitHubTool(BaseTool):
                     "username": username,
                     "stars_count": 0,
                     "repositories": [],
-                    "total_commits_last_year": 0,
+                    "total_commits_last_year": None,
+                    "commit_activity_verified": False,
                     "authentic_activity": False,
                     "error": str(e)
                 }

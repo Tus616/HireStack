@@ -29,7 +29,9 @@ class YouTubeTool(BaseTool):
                 "author_name": data.get("author_name", "Unknown Channel"),
                 "type": data.get("type", "video"),
                 "thumbnail_url": data.get("thumbnail_url", ""),
-                "transcript": f"Audited YouTube presentation title '{data.get('title')}' by '{data.get('author_name')}'."
+                "transcript": "",
+                "transcript_available": False,
+                "metadata_summary": f"YouTube oEmbed metadata found for title '{data.get('title')}' by '{data.get('author_name')}'."
             }
         except Exception as e:
             logger.error(f"YouTubeTool failed to query oEmbed for '{video_url}': {e}")
@@ -38,5 +40,7 @@ class YouTubeTool(BaseTool):
                 "title": "Unreachable or private video",
                 "author_name": "Unknown",
                 "type": "video",
-                "transcript": f"Error fetching video details: {str(e)}"
+                "transcript": "",
+                "transcript_available": False,
+                "error": str(e)
             }

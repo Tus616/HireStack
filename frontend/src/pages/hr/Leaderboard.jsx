@@ -42,7 +42,7 @@ export default function Leaderboard() {
           <Loader2 className="w-8 h-8 animate-spin text-brand-500" />
         </div>
       ) : leaderboard.length === 0 ? (
-        <div className="glass-card p-12 text-center">
+        <div className="hr-hover-surface glass-card p-12 text-center">
           <Award className="w-12 h-12 text-zinc-600 mx-auto mb-4" />
           <h3 className="text-xl font-medium text-zinc-300 mb-2">No candidates yet</h3>
           <p className="text-zinc-500">Share this job posting to start receiving applications.</p>
@@ -52,7 +52,7 @@ export default function Leaderboard() {
           {leaderboard.map((item, index) => {
             const { candidate, ranking } = item;
             return (
-              <div key={candidate.id} className="glass-card p-6 flex flex-col md:flex-row items-center gap-6 hover:border-zinc-600 transition-colors">
+              <div key={candidate.id} className="interactive-surface glass-card p-6 flex flex-col md:flex-row items-center gap-6 hover:border-zinc-600">
                 <div className="flex-shrink-0 w-16 h-16 rounded-full bg-zinc-800 flex items-center justify-center text-2xl font-bold border-2 border-brand-500/30 text-brand-400">
                   #{index + 1}
                 </div>
@@ -75,7 +75,7 @@ export default function Leaderboard() {
                 <div className="flex-shrink-0 w-full md:w-auto mt-4 md:mt-0">
                   <button
                     onClick={() => navigate(`/hr/chat/${candidate.id}/${jobId}`)}
-                    className="w-full md:w-auto bg-brand-500 hover:bg-brand-600 text-white px-6 py-3 rounded-lg font-medium inline-flex items-center justify-center transition-colors shadow-lg shadow-brand-500/20"
+                    className="interactive-surface w-full md:w-auto bg-brand-500 hover:bg-brand-600 text-white px-6 py-3 rounded-lg border border-transparent font-medium inline-flex items-center justify-center shadow-lg shadow-brand-500/20"
                   >
                     <MessageSquare className="w-5 h-5 mr-2" /> Chat with AI
                   </button>
