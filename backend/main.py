@@ -6,15 +6,16 @@ import shutil
 import tempfile
 import asyncio
 import uuid
+import json
 from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form, Depends, BackgroundTasks, Query, Header
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form, Depends, BackgroundTasks, Query, Header, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from bson import ObjectId
 from pydantic import BaseModel, Field
 from typing import Dict, Any, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from backend.config import settings
 from backend.dependencies import get_authenticated_user, get_candidate_owner_id, get_candidate_session, get_candidate_user, get_hr_user
@@ -29,6 +30,15 @@ from backend.services.project_mentor import ProjectMentorService
 from backend.services.project_interview import ProjectInterviewService
 from backend.services.project_interview_questions import ProjectInterviewQuestionService
 from backend.services.resume_project_optimizer import ResumeProjectOptimizerService
+from backend.services.resume_evaluation_pipeline import (
+    build_evaluations_from_score,
+    classify_links,
+    create_tool_tasks,
+    run_tool_tasks,
+    deterministic_resume_intelligence,
+    extract_resume_links,
+    score_resume_evidence,
+)
 from backend.services.architecture_diagram import ArchitectureDiagramService
 from backend.services.codebase_search import CodebaseSearchService
 from backend.services.project_storage import (
@@ -37,6 +47,26 @@ from backend.services.project_storage import (
     ProjectStorageService,
     UnsupportedProjectFileError,
     sanitize_filename,
+)
+from backend.services.pending_resume_evaluations import (
+    PendingEvaluationAlreadyUsed,
+    PendingEvaluationError,
+    PendingEvaluationExpired,
+    PendingEvaluationForbidden,
+    PendingEvaluationNotFound,
+    complete_pending_evaluation,
+    consume_oauth_state,
+    create_oauth_state,
+    create_pending_evaluation,
+    fail_pending_evaluation,
+    load_pending_evaluation,
+    mark_pending_in_progress,
+)
+from backend.tools.google_oauth import (
+    google_credentials_path,
+    google_oauth_status as get_google_oauth_status,
+    google_token_path,
+    required_google_scopes,
 )
 from backend.graph import app_graph
 from backend.graph.workflow import ensure_scored_state
@@ -285,6 +315,22 @@ class EvaluationResponse(BaseModel):
     fallbackUsed: bool = False
     warnings: List[str] = Field(default_factory=list)
     application: Optional[Dict[str, Any]] = None
+    score_mode: Optional[str] = None
+    confidence: Optional[float] = None
+    components: Dict[str, Any] = Field(default_factory=dict)
+    tool_evidence: List[Dict[str, Any]] = Field(default_factory=list)
+    verification_summary: Dict[str, Any] = Field(default_factory=dict)
+    fallback_reason: Optional[str] = None
+    limitations: List[str] = Field(default_factory=list)
+    report: Optional[Dict[str, Any]] = None
+    google_doc_status: Optional[Dict[str, Any]] = None
+    email_status: Optional[Dict[str, Any]] = None
+    status: Optional[str] = None
+    authorization_required: bool = False
+    oauth_url: Optional[str] = None
+    pending_evaluation_id: Optional[str] = None
+    message: Optional[str] = None
+    google_oauth_status: Optional[Dict[str, Any]] = None
 
 
 class HrRegistrationRequest(BaseModel):
@@ -354,6 +400,20 @@ def public_resume_score_payload(result_state: Dict[str, Any]) -> Dict[str, Any]:
         "providerUsed": result_state.get("provider_used") or "ai",
         "fallbackUsed": bool(result_state.get("fallback_used", False)),
         "warnings": list(result_state.get("warnings") or []),
+        "score_mode": result_state.get("score_mode") or (result_state.get("scoring") or {}).get("score_mode"),
+        "confidence": (result_state.get("scoring") or {}).get("confidence") or getattr(ranking, "confidence", None),
+        "components": (result_state.get("scoring") or {}).get("components") or {},
+        "tool_evidence": list(result_state.get("tool_evidence") or []),
+        "verification_summary": {
+            "verified": len([item for item in (result_state.get("tool_evidence") or []) if item.get("status") == "verified"]),
+            "partial": len([item for item in (result_state.get("tool_evidence") or []) if item.get("status") in {"partially_verified", "unauthorized"}]),
+            "failed": len([item for item in (result_state.get("tool_evidence") or []) if item.get("status") in {"failed", "unreachable"}]),
+        },
+        "fallback_reason": result_state.get("fallback_reason"),
+        "limitations": list((result_state.get("scoring") or {}).get("limitations") or []),
+        "report": result_state.get("report"),
+        "google_doc_status": result_state.get("google_doc_status"),
+        "email_status": result_state.get("email_status"),
     }
 
 
@@ -377,66 +437,64 @@ def resume_keywords(text: str) -> List[str]:
     return keywords[:80]
 
 
-def deterministic_resume_score_state(raw_resume_text: str, job_description: str, warnings: List[str]) -> Dict[str, Any]:
+async def deterministic_resume_score_state(raw_resume_text: str, job_description: str, warnings: List[str]) -> Dict[str, Any]:
     resume_text = raw_resume_text or ""
-    jd_keywords = resume_keywords(job_description)
-    resume_terms = set(resume_keywords(resume_text))
-    matched = [keyword for keyword in jd_keywords if keyword in resume_terms]
-    missing = [keyword for keyword in jd_keywords if keyword not in resume_terms][:12]
-    denominator = max(len(jd_keywords), 1)
-    score = round(max(0, min(100, (len(matched) / denominator) * 100)), 1)
-    tier = match_tier_from_score(score)
-    strengths = matched[:8] or resume_keywords(resume_text)[:5]
-    feedback = (
-        f"Deterministic fallback score: {score}/100. "
-        f"Matched {len(matched)} of {len(jd_keywords)} job-description keywords found in the resume. "
-        "AI providers were unavailable or timed out, so this result is based on transparent keyword overlap."
-    )
-    candidate = Candidate(
-        name="Resume Playground Candidate",
-        email="candidate@example.com",
-        resume_text=resume_text[:20000],
-        skills=strengths,
-        experience_years=0,
-    )
-    technical = TechnicalEvaluation(
-        skills=strengths,
-        projects=[],
-        technical_depth="Deterministic fallback based on resume and job-description keyword overlap.",
-        github={},
-        coding_profiles=[],
-        research=[],
-        open_source=[],
-        technical_strengths=strengths,
-    )
-    verification = VerificationEvaluation(
-        evidence_audited=[],
-        portfolio_authenticity="Not assessed during deterministic fallback.",
-        certificates_verified=[],
-        github_authenticity="Not assessed during deterministic fallback.",
-        timeline_consistency="Not assessed during deterministic fallback.",
-        broken_links=[],
-        confidence_score=0.5,
-    )
-    match_eval = JobMatchEvaluation(
-        job_id="custom",
-        required_skills_match=[SkillMatch(skill=keyword, matched=keyword in resume_terms, evidence="keyword overlap") for keyword in jd_keywords[:40]],
-        preferred_skills_match=[],
-        experience_match="Deterministic fallback did not infer years of experience.",
-        industry_match="Deterministic fallback did not infer industry fit.",
-        skill_gap=missing,
-    )
-    ranking = Ranking(final_score=score, rank_tier=tier, confidence=0.5, reason=feedback)
-    return {
-        "candidate": candidate,
-        "technical_evaluation": technical,
-        "verification_evaluation": verification,
-        "job_match_evaluation": match_eval,
-        "ranking": ranking,
-        "provider_used": "deterministic",
+    links = extract_resume_links(resume_text)
+    classified = classify_links(links)
+    
+    tasks = create_tool_tasks(classified)
+    tool_evidence = await run_tool_tasks(tasks, None)
+    
+    intelligence = deterministic_resume_intelligence(resume_text, None, classified, warnings)
+    state: Dict[str, Any] = {
+        "raw_resume_text": resume_text,
+        "job_description": job_description,
+        "candidate": None,
+        "extracted_links": links,
+        "classified_links": classified,
+        "resume_intelligence": intelligence,
+        "tool_evidence": tool_evidence,
         "fallback_used": True,
-        "warnings": warnings,
+        "fallback_reason": warnings[-1] if warnings else "AI workflow unavailable; evidence-based deterministic fallback used.",
     }
+    scoring = score_resume_evidence(state)
+    state["scoring"] = scoring
+    state["score_mode"] = scoring.get("score_mode", "degraded_fallback")
+    state["provider_used"] = "deterministic"
+    state["warnings"] = warnings
+    state.update(build_evaluations_from_score(state, scoring))
+    legacy_feedback_prefix = f"Fallback score ({state['score_mode']}): {state['ranking'].final_score}/100. "
+    state["ranking"].reason = legacy_feedback_prefix + state["ranking"].reason
+    state["report"] = {
+        "summary": state["ranking"].reason,
+        "score_mode": state["score_mode"],
+        "components": scoring.get("components") or {},
+        "limitations": scoring.get("limitations") or [],
+        "tool_evidence": tool_evidence,
+    }
+    state["google_doc_status"] = {"status": "skipped", "reason": "fallback_or_disabled"}
+    state["email_status"] = {"status": "skipped", "reason": "fallback_or_disabled"}
+    return state
+
+
+def google_authorization_required_payload(pending_record: Dict[str, Any], oauth_status: Dict[str, Any]) -> EvaluationResponse:
+    pending_id = pending_record["pending_evaluation_id"]
+    message = "Google authorization is required to continue verification."
+    return EvaluationResponse(
+        success=False,
+        candidate=None,
+        ranking=None,
+        reason=message,
+        status="authorization_required",
+        authorization_required=True,
+        oauth_url=_oauth_start_url(pending_id),
+        pending_evaluation_id=pending_id,
+        message=message,
+        google_oauth_status=oauth_status,
+        providerUsed="pending_google_auth",
+        fallbackUsed=False,
+        warnings=[],
+    )
 
 
 def _candidate_settings_root() -> Path:
@@ -953,6 +1011,122 @@ async def health_check():
         "app_name": "HireStack API",
         **database_health,
     }
+
+
+def _require_local_google_oauth_request(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    if host not in {"127.0.0.1", "::1", "localhost"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Google OAuth setup is local-only.")
+
+
+def _google_oauth_flow(scopes: Optional[List[str]] = None):
+    from google_auth_oauthlib.flow import Flow
+
+    credentials_path = google_credentials_path()
+    if not credentials_path.exists():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Google credentials.json is missing.")
+    oauth_scopes = scopes if scopes is not None else required_google_scopes()
+    if not oauth_scopes:
+        oauth_scopes = required_google_scopes()
+    return Flow.from_client_secrets_file(
+        str(credentials_path),
+        scopes=oauth_scopes,
+        redirect_uri=settings.GOOGLE_REDIRECT_URI,
+        autogenerate_code_verifier=False,
+    )
+
+
+def _oauth_start_url(pending_evaluation_id: Optional[str] = None) -> str:
+    query = {}
+    if pending_evaluation_id:
+        query["pending_evaluation_id"] = pending_evaluation_id
+    suffix = f"?{urlencode(query)}" if query else ""
+    return f"http://localhost:8000/auth/google/start{suffix}"
+
+
+def _frontend_oauth_redirect(path: str, params: Dict[str, str]) -> str:
+    safe_path = path if path.startswith("/") else "/candidate/playground"
+    query = urlencode(params)
+    return f"{settings.FRONTEND_URL.rstrip('/')}{safe_path}?{query}"
+
+
+@app.get("/auth/google/status", tags=["System"])
+async def google_oauth_status(request: Request):
+    _require_local_google_oauth_request(request)
+    return get_google_oauth_status(refresh_if_possible=True)
+
+
+@app.get("/auth/google/start", tags=["System"])
+async def start_google_oauth(request: Request, pending_evaluation_id: Optional[str] = Query(default=None)):
+    _require_local_google_oauth_request(request)
+    logger.info("[GOOGLE_AUTH] OAuth start requested.")
+    if pending_evaluation_id:
+        try:
+            load_pending_evaluation(pending_evaluation_id)
+        except PendingEvaluationError:
+            return HTMLResponse(
+                "<!doctype html><html><body><h1>Google authorization cannot start</h1>"
+                "<p>The pending resume evaluation was not found or has expired.</p></body></html>",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+    scopes = required_google_scopes()
+    if not scopes:
+        return RedirectResponse(_frontend_oauth_redirect("/candidate/playground", {"google_auth": "not_required"}))
+    oauth_state = create_oauth_state(pending_evaluation_id)
+    flow = _google_oauth_flow()
+    auth_url, _ = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        prompt="consent",
+        state=oauth_state,
+    )
+    logger.info("[GOOGLE_AUTH] OAuth start created.")
+    return RedirectResponse(auth_url)
+
+
+@app.get("/auth/google/callback", response_class=HTMLResponse, tags=["System"])
+async def google_oauth_callback(
+    request: Request,
+    code: str = Query(default=""),
+    error: str = Query(default=""),
+    state: str = Query(default=""),
+):
+    _require_local_google_oauth_request(request)
+    logger.info("[GOOGLE_AUTH] Callback received.")
+    pending_id = None
+    return_path = "/candidate/playground"
+    try:
+        state_record = consume_oauth_state(state)
+        pending_id = state_record.get("pending_evaluation_id")
+        if pending_id:
+            pending = load_pending_evaluation(pending_id)
+            return_path = pending.get("frontend_return_path") or return_path
+    except PendingEvaluationError:
+        if not code:
+            return HTMLResponse(
+                "<!doctype html><html><body><h1>Google authorization failed</h1>"
+                "<p>The authorization state was invalid or expired. Please retry the resume analysis.</p></body></html>",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        logger.warning("[GOOGLE_AUTH] OAuth state was invalid or expired; continuing token creation without pending evaluation.")
+    if error:
+        return RedirectResponse(_frontend_oauth_redirect(return_path, {"google_auth": "denied", **({"pending_evaluation_id": pending_id} if pending_id else {})}))
+    if not code:
+        return RedirectResponse(_frontend_oauth_redirect(return_path, {"google_auth": "failed", "reason": "missing_code", **({"pending_evaluation_id": pending_id} if pending_id else {})}))
+    try:
+        flow = _google_oauth_flow()
+        flow.fetch_token(code=code)
+        token_path = google_token_path()
+        token_path.write_text(flow.credentials.to_json(), encoding="utf-8")
+        oauth_status = get_google_oauth_status(refresh_if_possible=False)
+        if not oauth_status.get("token_file_exists") or oauth_status.get("token_missing_scopes"):
+            return RedirectResponse(_frontend_oauth_redirect(return_path, {"google_auth": "failed", "reason": "missing_scopes", **({"pending_evaluation_id": pending_id} if pending_id else {})}))
+        logger.info("[GOOGLE_AUTH] Token stored successfully.")
+        logger.info("[GOOGLE_AUTH] Required scopes verified.")
+        return RedirectResponse(_frontend_oauth_redirect(return_path, {"google_auth": "success", **({"pending_evaluation_id": pending_id} if pending_id else {})}))
+    except Exception:
+        logger.exception("[GOOGLE_AUTH] Authorization code exchange failed.")
+        return RedirectResponse(_frontend_oauth_redirect(return_path, {"google_auth": "failed", "reason": "callback_failed", **({"pending_evaluation_id": pending_id} if pending_id else {})}))
 
 
 @app.get(f"{settings.API_V1_STR}/auth/me", response_model=AuthenticatedUserPublic, tags=["Authentication"])
@@ -3999,18 +4173,40 @@ async def evaluate_candidate(
     job_id: Optional[str] = Form(None, description="Target Job posting identifier."),
     custom_job_description: Optional[str] = Form(None, description="Playground mode: custom job description text."),
     candidate_id: Optional[str] = Form(None, description="Optional Candidate ID if pre-existing in database."),
-    file: UploadFile = File(..., description="Candidate resume file (PDF)."),
+    pending_evaluation_id: Optional[str] = Form(None, description="Pending resume evaluation to resume after Google OAuth."),
+    frontend_return_path: Optional[str] = Form(None, description="Existing frontend route to return to after Google OAuth."),
+    file: Optional[UploadFile] = File(None, description="Candidate resume file (PDF)."),
     current_user: AuthenticatedPrincipal = Depends(get_candidate_user)
 ):
     """
     Starts the full LangGraph recruitment workflow.
     If custom_job_description is provided instead of job_id, runs in Playground mode (no DB saves).
     """
-    logger.info(f"Starting evaluation workflow for job_id: {job_id} or custom JD")
+    logger.info("[RESUME] Evaluation request received.")
     evaluation_started_at = asyncio.get_running_loop().time()
     candidate_settings: Optional[CandidateSettingsPublic] = None
     application_identity: Optional[Dict[str, Any]] = None
     application_resume_snapshot: Optional[Dict[str, Any]] = None
+    pending_record: Optional[Dict[str, Any]] = None
+    upload_filename = file.filename if file else "resume.pdf"
+    upload_content_type = file.content_type if file else "application/pdf"
+    tmp_path = ""
+
+    if pending_evaluation_id:
+        try:
+            pending_record = load_pending_evaluation(pending_evaluation_id, owner_user_id=current_user.uid)
+        except PendingEvaluationNotFound:
+            raise safe_error(status.HTTP_404_NOT_FOUND, "PENDING_EVALUATION_NOT_FOUND", "Pending resume evaluation was not found.")
+        except PendingEvaluationExpired:
+            raise safe_error(status.HTTP_410_GONE, "PENDING_EVALUATION_EXPIRED", "Pending resume evaluation expired. Please upload the resume again.")
+        except PendingEvaluationForbidden:
+            raise safe_error(status.HTTP_403_FORBIDDEN, "PENDING_EVALUATION_FORBIDDEN", "Pending resume evaluation belongs to another user.")
+        job_id = pending_record.get("job_id")
+        custom_job_description = pending_record.get("custom_job_description")
+        candidate_id = pending_record.get("candidate_id")
+        upload_filename = pending_record.get("upload_filename") or upload_filename
+        upload_content_type = pending_record.get("content_type") or upload_content_type
+        logger.info("[RESUME] Pending evaluation resumed.")
     
     # Fetch job from database or use custom
     if job_id:
@@ -4026,8 +4222,8 @@ async def evaluate_candidate(
         except LookupError:
             raise safe_error(status.HTTP_409_CONFLICT, "PROFILE_INCOMPLETE", "Complete your profile before applying for this role.")
         application_identity = _candidate_application_identity(current_user, candidate_settings)
-        upload_name = sanitize_filename(file.filename or "")
-        upload_type = (file.content_type or "").lower()
+        upload_name = sanitize_filename(upload_filename or "")
+        upload_type = (upload_content_type or "").lower()
         if Path(upload_name).suffix.lower() != ".pdf" or upload_type not in {"application/pdf", "application/octet-stream", ""}:
             raise safe_error(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_FILE_TYPE", "Please upload a PDF resume.")
         job_description = job.job_description
@@ -4039,13 +4235,49 @@ async def evaluate_candidate(
     
     # Save file to temp location
     raw_resume_text = ""
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-        content = await file.read()
-        if job_id and len(content) > settings.CANDIDATE_RESUME_MAX_MB * 1024 * 1024:
-            raise safe_error(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "FILE_TOO_LARGE", "Uploaded file is too large.")
+    pdf_result: Dict[str, Any] = {}
+    if pending_record:
+        tmp_path = pending_record.get("resume_file_path") or ""
+        if not tmp_path or not Path(tmp_path).exists():
+            raise safe_error(status.HTTP_410_GONE, "PENDING_RESUME_MISSING", "Pending resume file expired. Please upload the resume again.")
+        content = Path(tmp_path).read_bytes()
         _validate_pdf_bytes(content)
-        tmp.write(content)
-        tmp_path = tmp.name
+    else:
+        if file is None:
+            raise safe_error(status.HTTP_422_UNPROCESSABLE_ENTITY, "RESUME_FILE_REQUIRED", "Please upload a PDF resume.")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            content = await file.read()
+            if job_id and len(content) > settings.CANDIDATE_RESUME_MAX_MB * 1024 * 1024:
+                raise safe_error(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "FILE_TOO_LARGE", "Uploaded file is too large.")
+            _validate_pdf_bytes(content)
+            tmp.write(content)
+            tmp_path = tmp.name
+
+    logger.info("[GOOGLE_AUTH] Token check started.")
+    oauth_status = get_google_oauth_status(refresh_if_possible=True)
+    if oauth_status.get("authorization_required"):
+        logger.info("[GOOGLE_AUTH] Authorization required: token missing or invalid.")
+        if pending_record is None:
+            pending_record = create_pending_evaluation(
+                owner_user_id=current_user.uid,
+                job_id=job_id,
+                custom_job_description=custom_job_description,
+                candidate_id=candidate_id,
+                upload_filename=upload_filename or "resume.pdf",
+                content_type=upload_content_type or "application/pdf",
+                source_file_path=tmp_path,
+                frontend_return_path=frontend_return_path or ("/candidate/playground" if custom_job_description else "/candidate/apply"),
+            )
+            logger.info("[RESUME] Pending evaluation created: %s", pending_record["pending_evaluation_id"])
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        return google_authorization_required_payload(pending_record, oauth_status)
+
+    if pending_record:
+        try:
+            pending_record = mark_pending_in_progress(pending_record["pending_evaluation_id"], owner_user_id=current_user.uid)
+        except PendingEvaluationAlreadyUsed as exc:
+            raise safe_error(status.HTTP_409_CONFLICT, "PENDING_EVALUATION_ALREADY_USED", str(exc))
 
     try:
         if job_id:
@@ -4054,9 +4286,9 @@ async def evaluate_candidate(
             pending_extraction["parsed_status"] = "EXTRACTING"
             application_resume_snapshot = _store_application_resume_snapshot(
                 current_user.uid,
-                file.filename or "application-resume.pdf",
+                upload_filename or "application-resume.pdf",
                 tmp_path,
-                file.content_type or "application/pdf",
+                upload_content_type or "application/pdf",
                 len(content),
                 pending_extraction,
             )
@@ -4093,7 +4325,7 @@ async def evaluate_candidate(
         failed_extraction["parsed_status"] = "FAILED"
         application_resume_snapshot.update(failed_extraction)
     finally:
-        if os.path.exists(tmp_path):
+        if tmp_path and not pending_record and os.path.exists(tmp_path):
             os.remove(tmp_path)
     
     if (not raw_resume_text or raw_resume_text == "Failed to parse PDF.") and not job_id:
@@ -4109,13 +4341,26 @@ async def evaluate_candidate(
         "job_id": job_id,
         "job_description": job_description,
         "raw_resume_text": raw_resume_text,
+        "pdf_result": pdf_result,
         "candidate": None,
         "job": job,
+        "extracted_links": [],
+        "classified_links": [],
+        "resume_intelligence": None,
+        "verification_tasks": [],
+        "tool_results": [],
+        "tool_evidence": [],
         "evidence": None,
         "technical_evaluation": None,
         "verification_evaluation": None,
         "job_match_evaluation": None,
         "ranking": None,
+        "scoring": None,
+        "score_mode": None,
+        "fallback_reason": None,
+        "report": None,
+        "google_doc_status": None,
+        "email_status": None,
         "chat_history": [],
         "next_action": "parse",
         "errors": []
@@ -4136,16 +4381,16 @@ async def evaluate_candidate(
             score_payload = public_resume_score_payload(result_state)
         except HTTPException as score_error:
             fallback_warnings.append(score_error.detail.get("message", "AI workflow did not generate a score.") if isinstance(score_error.detail, dict) else str(score_error.detail))
-            result_state = deterministic_resume_score_state(raw_resume_text, job_description, fallback_warnings)
+            result_state = await deterministic_resume_score_state(raw_resume_text, job_description, fallback_warnings)
             score_payload = public_resume_score_payload(result_state)
     except asyncio.TimeoutError:
         fallback_warnings.append("AI evaluation timed out. Deterministic fallback was used.")
-        result_state = deterministic_resume_score_state(raw_resume_text, job_description, fallback_warnings)
+        result_state = await deterministic_resume_score_state(raw_resume_text, job_description, fallback_warnings)
         score_payload = public_resume_score_payload(result_state)
     except Exception as graph_error:
         logger.warning("AI evaluation failed; deterministic fallback will be used: %s", graph_error)
         fallback_warnings.append(f"AI evaluation failed: {type(graph_error).__name__}. Deterministic fallback was used.")
-        result_state = deterministic_resume_score_state(raw_resume_text, job_description, fallback_warnings)
+        result_state = await deterministic_resume_score_state(raw_resume_text, job_description, fallback_warnings)
         score_payload = public_resume_score_payload(result_state)
     score_payload["warnings"] = list(dict.fromkeys([*(score_payload.get("warnings") or []), *resume_extraction_warnings]))
 
@@ -4178,13 +4423,17 @@ async def evaluate_candidate(
                 candidate_id=result_state["candidate_id"],
                 ranking=result_state["ranking"],
                 result_state=result_state,
-                resume_filename=file.filename or "",
+                resume_filename=upload_filename or "",
                 principal=current_user,
                 candidate_settings=candidate_settings,
                 application_resume=application_resume_snapshot,
             )
         else:
             application_id = None
+
+        if pending_record:
+            complete_pending_evaluation(pending_record["pending_evaluation_id"])
+            logger.info("[RESUME] Evaluation completed.")
             
         return EvaluationResponse(
             success=True,
@@ -4204,6 +4453,8 @@ async def evaluate_candidate(
             **score_payload,
         )
     except Exception as e:
+        if pending_record:
+            fail_pending_evaluation(pending_record["pending_evaluation_id"], type(e).__name__)
         logger.error(f"Error during evaluation response handling: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
