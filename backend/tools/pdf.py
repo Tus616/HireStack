@@ -67,6 +67,7 @@ class PDFTool(BaseTool):
                 "file_path": file_path,
                 "page_count": page_count,
                 "extracted_text": extracted_text,
+                "extracted_urls": sorted(extracted_urls),
                 "metadata": metadata
             }
         except Exception as e:
