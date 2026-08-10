@@ -1,10 +1,15 @@
-# Environments
-venv/
-env/
-.venv/
+# Environments and local secrets
 .env
 .env.*
 !.env.example
+!.env.template
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.template
+venv/
+env/
+.venv/
 
 # Python Cache
 __pycache__/
@@ -12,6 +17,14 @@ __pycache__/
 *.pyo
 *.pyd
 .Python
+.pytest_cache/
+.pytest_tmp/
+pytest_temp/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
 build/
 develop-eggs/
 dist/
@@ -38,6 +51,10 @@ secret.json
 firebase-service-account*.json
 *firebase-adminsdk*.json
 serviceAccountKey.json
+*.pem
+*.key
+*.p12
+*.pfx
 firebase-debug.log
 .firebase/
 
@@ -61,10 +78,27 @@ node_modules/
 frontend/.env
 dist/
 build/
+.vite/
+.cache/
+coverage/
 *.log
 npm-debug.log
+yarn-debug.log*
 yarn-error.log
-.vite/
+pnpm-debug.log*
+
+# Local runtime/user data and QA artifacts
+data/
+test_resumes/
+qa-screenshots/
+scratch/
+logs/
+*.tmp
+*.temp
+*.bak
+*.old
+*.orig
+*~
 
 
 firebase-service-account.json
