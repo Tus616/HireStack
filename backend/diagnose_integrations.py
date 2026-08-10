@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from backend.tools.google_oauth import GOOGLE_API_SCOPES
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = BASE_DIR / ".env"
 
@@ -185,6 +187,10 @@ def gmail_diagnostic(values: Dict[str, str]) -> Dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
         token_has_refresh = bool(data.get("refresh_token"))
         token_expired = bool(data.get("expiry")) if data.get("expiry") else None
+        token_scopes = set((data.get("scope") or "").split())
+        token_missing_scopes = sorted(set(GOOGLE_API_SCOPES) - token_scopes)
+    else:
+        token_missing_scopes = GOOGLE_API_SCOPES
     error_category = None
     if not credentials.get("exists"):
         error_category = "credentials_file_missing"
@@ -200,6 +206,7 @@ def gmail_diagnostic(values: Dict[str, str]) -> Dict[str, Any]:
         "token_file_exists": token.get("exists", False),
         "token_has_refresh_token": token_has_refresh,
         "token_expired": token_expired,
+        "token_missing_scopes": token_missing_scopes,
         "gmail_api_client_created": False,
         "network_accessible": False,
         "real_api_verified": False,
@@ -222,8 +229,8 @@ def integration_matrix(values: Dict[str, str]) -> List[IntegrationStatus]:
     firebase_enabled = bool_value(values, "FIREBASE_AUTH_ENABLED", True)
     demo_auth = bool_value(values, "ALLOW_LEGACY_DEMO_AUTH", False)
     return [
-        IntegrationStatus("Google Docs", "Partial", "Yes", "Not Used", "Not Tested", "No", "No", "CONFIG REQUIRED" if external_writes_enabled else "WRITE DISABLED", "Reader uses public HTTP export, not authenticated Google Docs API; private docs are unsupported. Writer is disabled unless ENABLE_EXTERNAL_TOOL_WRITES=true."),
-        IntegrationStatus("Google Drive", "Partial", "Yes", "Not Used", "Not Tested", "No", "No", "CONFIG REQUIRED", "Uses public docs.google.com/uc HEAD/GET, not Drive API metadata/download endpoints; private files unsupported."),
+        IntegrationStatus("Google Docs", "Yes", "Yes", "Valid" if gmail_credentials["valid_json"] else "Missing/Invalid", "Not Tested", "Public export fallback", "No", "CONFIG REQUIRED" if not gmail_diag["token_file_exists"] else "PASS", "Reader uses authenticated Google Docs API when token.json exists; public export fallback remains for public docs. Writer is disabled unless ENABLE_EXTERNAL_TOOL_WRITES=true."),
+        IntegrationStatus("Google Drive", "Yes", "Yes", "Valid" if gmail_credentials["valid_json"] else "Missing/Invalid", "Not Tested", "Public link fallback", "No", "CONFIG REQUIRED" if not gmail_diag["token_file_exists"] else "PASS", "Uses authenticated Drive API metadata when token.json exists; public docs.google.com/uc fallback remains for public files."),
         IntegrationStatus("Gmail", "Yes", "Yes", "Valid" if gmail_credentials["valid_json"] else "Missing/Invalid", "Not Tested", "No", "No", "CONFIG REQUIRED" if external_writes_enabled and not gmail_diag["gmail_api_client_created"] else "WRITE DISABLED", "Uses Gmail API OAuth scopes; diagnostic never sends email. Sending is disabled unless ENABLE_EXTERNAL_TOOL_WRITES=true."),
         IntegrationStatus("Firebase Auth", "Yes", "Yes", "Valid" if firebase_file.get("valid_json") else "Missing/Invalid", "N/A", "Demo Auth Found" if demo_auth else "No", "No", "CONFIG REQUIRED" if firebase_enabled and not firebase_file.get("valid_json") and not values.get("FIREBASE_SERVICE_ACCOUNT_JSON") else "PASS", "firebase_admin verifies ID tokens; initialization fails closed when enabled and credentials are missing."),
         IntegrationStatus("MongoDB Atlas", "Yes", "Yes", "N/A", "Not Tested", "No", "No", "CONFIG REQUIRED" if not values.get("MONGODB_URI") or not values.get("MONGODB_DB_NAME") else "EXPECTED FAILURE", "Motor AsyncIOMotorClient uses MONGODB_URI and MONGODB_DB_NAME; no in-memory database fallback found."),

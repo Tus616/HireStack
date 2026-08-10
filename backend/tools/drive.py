@@ -1,8 +1,10 @@
 import logging
 import httpx
 import re
+import asyncio
 from typing import Any, Dict
 from backend.tools.base import BaseTool
+from backend.tools.google_oauth import GoogleOAuthSetupRequired, build_google_services
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,23 @@ class DriveTool(BaseTool):
             if not file_id:
                 raise ValueError("Could not extract Google Drive file ID from URL.")
                 
+            try:
+                metadata = await asyncio.to_thread(self._fetch_drive_metadata, file_id)
+                return {
+                    "file_url": file_url,
+                    "file_id": file_id,
+                    "filename": metadata.get("name", "downloaded_file"),
+                    "file_size_bytes": int(metadata.get("size") or 0),
+                    "mime_type": metadata.get("mimeType", "application/octet-stream"),
+                    "download_success": True,
+                    "authenticated": True,
+                    "web_view_link": metadata.get("webViewLink"),
+                }
+            except GoogleOAuthSetupRequired as e:
+                logger.info("DriveTool using public-link fallback because OAuth setup is incomplete: %s", e)
+            except Exception as e:
+                logger.warning("Drive API metadata lookup failed; trying public-link fallback: %s", e)
+
             download_url = f"https://docs.google.com/uc?export=download&id={file_id}"
             
             headers = {
@@ -64,7 +83,8 @@ class DriveTool(BaseTool):
                 "filename": filename,
                 "file_size_bytes": content_length,
                 "mime_type": content_type,
-                "download_success": True
+                "download_success": True,
+                "authenticated": False,
             }
         except Exception as e:
             logger.error(f"DriveTool failed for file '{file_url}': {e}")
@@ -76,3 +96,12 @@ class DriveTool(BaseTool):
                 "download_success": False,
                 "error": str(e)
             }
+
+    @staticmethod
+    def _fetch_drive_metadata(file_id: str) -> Dict[str, Any]:
+        drive_service = build_google_services(("drive",))["drive"]
+        return drive_service.files().get(
+            fileId=file_id,
+            fields="id,name,mimeType,size,webViewLink",
+            supportsAllDrives=True,
+        ).execute()

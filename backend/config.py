@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     GMAIL_SENDER_EMAIL: str = ""
     RECRUITER_NOTIFICATION_EMAIL: str = "recruiter@example.com"
     ENABLE_EXTERNAL_TOOL_WRITES: bool = False
+    GOOGLE_REDIRECT_URI: str = "http://localhost:8000/auth/google/callback"
+    FRONTEND_URL: str = "http://localhost:5173"
+    PENDING_EVALUATION_TTL_MINUTES: int = 30
 
     # Candidate Project Intake
     PROJECT_STORAGE_DIR: str = "data/candidate_projects"
@@ -137,10 +140,22 @@ class Settings(BaseSettings):
     CANDIDATE_PROFILE_PICTURE_MAX_MB: int = 5
     CANDIDATE_RESUME_MAX_MB: int = 10
     RESUME_EVALUATION_PDF_TIMEOUT_SECONDS: int = 10
-    RESUME_EVALUATION_GRAPH_TIMEOUT_SECONDS: int = 35
-    RESUME_EVALUATION_TOTAL_TIMEOUT_SECONDS: int = 55
-    LLM_PROVIDER_TIMEOUT_SECONDS: int = 12
+    RESUME_EVALUATION_GRAPH_TIMEOUT_SECONDS: int = 100
+    RESUME_EVALUATION_TOTAL_TIMEOUT_SECONDS: int = 120
+    LLM_PROVIDER_TIMEOUT_SECONDS: int = 45
     LLM_MAX_RETRIES_PER_PROVIDER: int = 1
+    ENABLE_GMAIL_REPORT: bool = False
+    ENABLE_GOOGLE_DOC_REPORT: bool = False
+    ENABLE_DRIVE_VERIFICATION: bool = True
+    ENABLE_YOUTUBE_VERIFICATION: bool = True
+    ENABLE_CERTIFICATE_VERIFICATION: bool = True
+    ENABLE_SEARCH_VERIFICATION: bool = True
+    ENABLE_CODING_PROFILE_VERIFICATION: bool = True
+    TOOL_TIMEOUT_SECONDS: int = 15
+    TOOL_MAX_RETRIES: int = 2
+    TOOL_CONCURRENCY_LIMIT: int = 4
+    LLM_TIMEOUT_SECONDS: int = 30
+    LLM_MAX_RETRIES: int = 2
 
     @property
     def gemini_keys(self) -> List[str]:

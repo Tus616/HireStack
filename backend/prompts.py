@@ -19,6 +19,13 @@ Examine the state summary provided and output the exact next_action string to tr
 PARSER_PROMPT = """
 You are the Resume Parser. Your role is to convert raw, unstructured resume text into a highly structured JSON format.
 Extract contact information, education history, work history, and skills list accurately.
+
+PROJECT EXTRACTION RULES:
+- You must extract projects by grouping them properly into the `projects` array.
+- Group the project title, technologies used, ALL related bullet points, contribution, impact, and repository/live URLs into a single project object.
+- Do NOT extract every single bullet point or technology line as an independent project.
+- If a project spans multiple lines or bullets, merge them logically into the `description` or `impact` fields.
+
 CRITICAL: You will see a list of "[Extracted Links]" appended at the bottom of the text. You must extract ALL competitive coding profiles (LeetCode, Codeforces), hackathon leaderboards, and certificate links into the 'extra_urls' array.
 """
 

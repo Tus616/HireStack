@@ -13,6 +13,17 @@ from backend.models import (
     Ranking
 )
 from backend.services.llm import LLMService
+from backend.services.resume_evaluation_pipeline import (
+    build_evaluations_from_score,
+    classify_links,
+    create_tool_tasks,
+    deterministic_resume_intelligence,
+    extract_resume_links,
+    render_report_summary,
+    run_tool_tasks,
+    score_resume_evidence,
+    _get_rank_tier,
+)
 from backend.prompts import (
     SUPERVISOR_PROMPT,
     PARSER_PROMPT,
@@ -36,54 +47,58 @@ logger = logging.getLogger(__name__)
 
 # ========================================================
 # GRAPH NODES IMPLEMENTATION
+
+import time
+from functools import wraps
+
+def with_workflow_logging(node_name: str):
+    def decorator(func):
+        @wraps(func)
+        async def wrapper(state: GraphState) -> Dict[str, Any]:
+            logger.info("[WORKFLOW] Node started: node=%s", node_name)
+            start_time = time.time()
+            try:
+                result = await func(state)
+                duration_ms = int((time.time() - start_time) * 1000)
+                logger.info("[WORKFLOW] Node completed: node=%s duration_ms=%s", node_name, duration_ms)
+                return result
+            except Exception as e:
+                logger.exception("[WORKFLOW] Node failed: node=%s exception=%s", node_name, type(e).__name__)
+                raise
+        return wrapper
+    return decorator
+
 # ========================================================
 
+
+@with_workflow_logging("supervisor")
 async def supervisor_node(state: GraphState) -> Dict[str, Any]:
     """
     Supervisor Node: Controls workflow transitions dynamically using an LLM.
     """
-    logger.info("Supervisor Node: Evaluating graph state...")
-    
-    # Critical failure catch to prevent infinite recursion before hitting LLM
-    if state.get("errors") and not state.get("candidate"):
-        logger.error("Supervisor halted workflow due to critical initialization errors.")
-        return {"next_action": "__end__"}
-
-    if state.get("ranking"):
-        logger.info("Supervisor ending workflow because ranking is already available.")
-        return {"next_action": "__end__"}
-        
-    try:
-        from backend.models import SupervisorDecision
-        import json
-        
-        # Prepare a compressed state summary for the LLM
-        state_summary = {
-            "has_raw_resume_text": bool(state.get("raw_resume_text")),
-            "has_parsed_candidate": bool(state.get("candidate")),
-            "has_evidence": bool(state.get("evidence")),
-            "has_evaluations": bool(state.get("technical_evaluation")),
-            "has_ranking": bool(state.get("ranking")),
-            "has_report_url": bool(state.get("report_url")),
-            "chat_history_length": len(state.get("chat_history") or []),
-            "errors": state.get("errors", [])
-        }
-        
-        prompt = SUPERVISOR_PROMPT + f"\n\nCurrent Graph State Summary:\n{json.dumps(state_summary, indent=2)}"
-        decision = await LLMService.generate_structured(prompt, response_model=SupervisorDecision)
-        
-        logger.info(f"Supervisor Decision: {decision.next_action} (Reasoning: {decision.reasoning})")
-        return {"next_action": decision.next_action}
-    except Exception as e:
-        logger.error(f"Supervisor failed to decide: {e}")
-        # Fallback static routing if LLM fails
-        if not state.get("candidate"): return {"next_action": "parse"}
-        if state.get("evidence") is None: return {"next_action": "tools"}
-        if not state.get("technical_evaluation"): return {"next_action": "evaluate"}
-        if not state.get("ranking"): return {"next_action": "consensus"}
-        return {"next_action": "__end__"}
+    logger.info("[PIPELINE] Supervisor evaluating deterministic route.")
+    if not state.get("candidate") and not state.get("resume_intelligence"):
+        return {"next_action": "parse"}
+    if not state.get("resume_intelligence"):
+        return {"next_action": "resume_intelligence"}
+    if not state.get("classified_links"):
+        return {"next_action": "classify_links"}
+    if not state.get("verification_tasks"):
+        return {"next_action": "tool_router"}
+    if state.get("evidence") is None:
+        return {"next_action": "evidence_builder"}
+    if not (state.get("technical_evaluation") and state.get("verification_evaluation") and state.get("job_match_evaluation")):
+        return {"next_action": "evaluate"}
+    if not state.get("ranking"):
+        return {"next_action": "consensus"}
+    if not state.get("report"):
+        return {"next_action": "report_generator"}
+    if state.get("email_status") is None:
+        return {"next_action": "email_sender"}
+    return {"next_action": "__end__"}
 
 
+@with_workflow_logging("resume_parser")
 async def resume_parser_node(state: GraphState) -> Dict[str, Any]:
     """
     Resume Parser Node: Extracts structured candidate details from raw text.
@@ -93,49 +108,92 @@ async def resume_parser_node(state: GraphState) -> Dict[str, Any]:
     try:
         prompt = PARSER_PROMPT + "\n\nResume Text:\n" + state.get("raw_resume_text", "")
         candidate = await LLMService.generate_structured(prompt, response_model=Candidate)
-        return {"candidate": candidate}
+        links = extract_resume_links(state.get("raw_resume_text") or "", state.get("pdf_result") or {}, candidate)
+        return {"candidate": candidate, "extracted_links": links, "next_action": "resume_intelligence"}
     except Exception as e:
         logger.error(f"Failed to parse resume: {e}")
-        return {"errors": state.get("errors", []) + [f"Parse error: {e}"]}
+        links = extract_resume_links(state.get("raw_resume_text") or "", state.get("pdf_result") or {}, None)
+        return {
+            "candidate": None,
+            "extracted_links": links,
+            "fallback_used": True,
+            "fallback_reason": f"Resume parser failed: {type(e).__name__}",
+            "next_action": "resume_intelligence",
+            "errors": state.get("errors", []) + [f"Parse error: {e}"],
+        }
 
 
+@with_workflow_logging("resume_intelligence")
 async def resume_intelligence_node(state: GraphState) -> Dict[str, Any]:
     """
     Resume Intelligence Node: Analyzes resume text to discover entities and targets.
     """
-    logger.info("Resume Intelligence Node: Extracting metadata and targets...")
-    # Mock update to candidate structure or custom flags
-    return {}
+    logger.info("[PIPELINE] Resume intelligence extraction started.")
+    links = state.get("extracted_links") or extract_resume_links(state.get("raw_resume_text") or "", state.get("pdf_result") or {}, state.get("candidate"))
+    classified = classify_links(links)
+    intelligence = deterministic_resume_intelligence(
+        state.get("raw_resume_text") or "",
+        state.get("candidate"),
+        classified,
+        state.get("errors") or [],
+    )
+    logger.info("[LINKS] %d unique links found.", len(classified))
+    return {
+        "extracted_links": links,
+        "classified_links": classified,
+        "resume_intelligence": intelligence,
+        "next_action": "classify_links",
+    }
 
 
+@with_workflow_logging("classify_links")
+async def classify_links_node(state: GraphState) -> Dict[str, Any]:
+    logger.info("[LINKS] Classifying resume links.")
+    classified = classify_links(state.get("extracted_links") or [])
+    counts: Dict[str, int] = {}
+    for link in classified:
+        key = link.get("link_type", "unknown")
+        counts[key] = counts.get(key, 0) + 1
+    logger.info("[LINKS] classified counts=%s", counts)
+    intelligence = dict(state.get("resume_intelligence") or {})
+    intelligence["links"] = classified
+    intelligence["coding_profiles"] = [link for link in classified if link.get("link_type") == "coding_profile"]
+    return {"classified_links": classified, "resume_intelligence": intelligence, "next_action": "tool_router"}
+
+
+@with_workflow_logging("tool_router")
 async def tool_router_node(state: GraphState) -> Dict[str, Any]:
     """
     Tool Router Node: Decides which independent tools are required to verify the profile.
     Only routing decisions are made here; it triggers the actual tool execution.
     """
-    logger.info("Tool Router Node: Analyzing required tool verifications...")
-    
-    # Mock deciding which tools need execution based on candidate details
-    # Returns tool tasks to run
-    candidate = state.get("candidate")
-    tools_to_run = []
-    if candidate:
-        if candidate.github_url:
-            tools_to_run.append("GitHubTool")
-        if candidate.portfolio_url:
-            tools_to_run.append("WebsiteTool")
-            
-    # Stash tool routing decisions in state metadata
-    return {"next_action": "execute_tools", "errors": []}
+    logger.info("[TOOLS] Routing classified links to verification tools.")
+    tasks = create_tool_tasks(state.get("classified_links") or [])
+    return {"verification_tasks": tasks, "next_action": "evidence_builder", "errors": state.get("errors") or []}
 
 
+@with_workflow_logging("evidence_builder")
 async def evidence_builder_node(state: GraphState) -> Dict[str, Any]:
     """
     Evidence Builder Node: Executes tools independently and gathers all outputs into Evidence items.
     Tools never call each other; they are triggered here and outputs are consolidated.
     """
-    logger.info("Evidence Builder Node: Executing tools and compiling evidence...")
-    
+    logger.info("[TOOLS] Evidence builder executing verification tasks.")
+    tasks = state.get("verification_tasks") or create_tool_tasks(state.get("classified_links") or [])
+    tool_evidence = await run_tool_tasks(tasks, state.get("candidate"))
+    evidence_list = [
+        Evidence(
+            evidence_type=item.get("link_type") or item.get("tool_name") or "LinkEvidence",
+            source_url=item.get("url") or "",
+            verification_status=item.get("status") or "failed",
+            content_summary="; ".join(item.get("evidence") or item.get("warnings") or [item.get("error") or "No evidence text available."])[:1000],
+            extracted_metadata=item,
+        )
+        for item in tool_evidence
+    ]
+    logger.info("[TOOLS] verification completed: %d evidence item(s).", len(evidence_list))
+    return {"tool_evidence": tool_evidence, "evidence": evidence_list, "next_action": "evaluate"}
+
     evidence_list: List[Evidence] = []
     candidate = state.get("candidate")
     
@@ -235,6 +293,7 @@ async def evidence_builder_node(state: GraphState) -> Dict[str, Any]:
 # PARALLEL EVALUATORS
 # ========================================================
 
+@with_workflow_logging("technical_evaluator")
 async def technical_evaluator_node(state: GraphState) -> Dict[str, Any]:
     """
     Technical Evaluator Node (Runs in Parallel):
@@ -254,6 +313,7 @@ async def technical_evaluator_node(state: GraphState) -> Dict[str, Any]:
         return {"errors": state.get("errors", []) + [f"Tech eval error: {e}"]}
 
 
+@with_workflow_logging("verification_evaluator")
 async def verification_evaluator_node(state: GraphState) -> Dict[str, Any]:
     """
     Verification Evaluator Node (Runs in Parallel):
@@ -273,6 +333,7 @@ async def verification_evaluator_node(state: GraphState) -> Dict[str, Any]:
         return {"errors": state.get("errors", []) + [f"Verif eval error: {e}"]}
 
 
+@with_workflow_logging("job_matching_evaluator")
 async def job_matching_evaluator_node(state: GraphState) -> Dict[str, Any]:
     """
     Job Matching Evaluator Node (Runs in Parallel):
@@ -297,13 +358,39 @@ async def job_matching_evaluator_node(state: GraphState) -> Dict[str, Any]:
 # DETERMINISTIC CONSENSUS NODE
 # ========================================================
 
+@with_workflow_logging("consensus")
 async def consensus_node(state: GraphState) -> Dict[str, Any]:
     """
     Consensus Ranking Node: Merges parallel evaluation outputs using pure Python deterministic logic.
     Does NOT call an LLM. Calculates Final Score, Rank Tier, Confidence, and Detailed Explanation.
     """
     logger.info("Consensus Node: Evaluating scores and tiering deterministically...")
+    if state.get("scoring") and state.get("ranking"):
+        scoring = state["scoring"]
+        logger.info("[SCORING] Preserving evidence-based consensus score=%s mode=%s", scoring.get("overall_score"), scoring.get("score_mode"))
+        return {"ranking": state["ranking"], "score_mode": scoring.get("score_mode"), "scoring": scoring}
     
+    if state.get("resume_intelligence") or state.get("candidate"):
+        try:
+            scoring = score_resume_evidence(state)
+            final_score = scoring.get("overall_score", 0.0)
+            tier = _get_rank_tier(final_score)
+                
+            reason = (
+                f"Consensus Score: {final_score:.1f}/100.0. "
+                f"Unified scoring pipeline invoked dynamically."
+            )
+            ranking = Ranking(
+                final_score=final_score,
+                rank_tier=tier,
+                confidence=scoring.get("confidence", 0.0),
+                reason=reason
+            )
+            return {"ranking": ranking, "scoring": scoring, "score_mode": scoring.get("score_mode")}
+        except Exception as e:
+            logger.error(f"Failed to run unified scoring dynamically: {e}")
+
+    logger.info("Consensus Node: Falling back to deterministic contract due to missing data.")
     tech = state.get("technical_evaluation")
     verif = state.get("verification_evaluation")
     match = state.get("job_match_evaluation")
@@ -312,67 +399,48 @@ async def consensus_node(state: GraphState) -> Dict[str, Any]:
         logger.error("Consensus node missing parallel evaluations. Returning error state.")
         return {"errors": state.get("errors", []) + ["Consensus node requires outputs from all parallel evaluation nodes."]}
 
-    # --- DETERMINISTIC SCORING ALGORITHM ---
-    
-    # 1. Technical Capability Score (0-100)
-    # Based on count of strengths and verified projects
-    tech_base = len(tech.technical_strengths) * 20.0  # e.g., 3 strengths * 20 = 60
-    tech_project_bonus = len(tech.projects) * 10.0     # e.g., 1 project * 10 = 10
-    tech_score = min(tech_base + tech_project_bonus, 100.0)
-
-    # 2. Verification Trust Score (0-100)
-    # Calculated from auditor's confidence score, penalized by broken links
-    verif_base = verif.confidence_score * 100.0
-    broken_link_penalty = len(verif.broken_links) * 10.0
-    verif_score = max(0.0, min(verif_base - broken_link_penalty, 100.0))
-
-    # 3. Job Match Alignment Score (0-100)
-    # Percent of required skills matching the requirement
-    total_req = len(match.required_skills_match)
-    matched_req = sum(1 for item in match.required_skills_match if (item.get("matched", False) if isinstance(item, dict) else getattr(item, "matched", False)))
-    match_score = (matched_req / total_req * 100.0) if total_req > 0 else 100.0
-
-    # 4. Final Weighted Scoring
-    # Architecture weights: Tech (40%), Match (40%), Verification Trust (20%)
-    final_score = (tech_score * 0.4) + (match_score * 0.4) + (verif_score * 0.2)
-
-    # Determine Rank Tier
-    if final_score >= 85.0:
-        tier = "Tier 1 - Strong Fit"
-    elif final_score >= 65.0:
-        tier = "Tier 2 - Good Fit"
-    else:
-        tier = "Tier 3 - Not Recommended"
-
-    # Compute overall confidence (audited confidence)
-    overall_confidence = verif.confidence_score
-
-    reason = (
-        f"Consensus Score: {final_score:.1f}/100.0. "
-        f"Calculated deterministically as: "
-        f"Technical Score = {tech_score:.1f} (Weight 40%), "
-        f"Job Match Score = {match_score:.1f} (Weight 40%), "
-        f"Verification Trust = {verif_score:.1f} (Weight 20%)."
-    )
-
+    fallback_reason = state.get("fallback_reason", "Insufficient data to score candidate definitively.")
     ranking = Ranking(
-        final_score=final_score,
-        rank_tier=tier,
-        confidence=overall_confidence,
-        reason=reason
+        final_score=0.0,
+        rank_tier="Tier 3 - Not Recommended",
+        confidence=0.0,
+        reason=f"Fallback: {fallback_reason}"
     )
     
-    return {"ranking": ranking}
+    return {"ranking": ranking, "score_mode": "fallback"}
 
 
+@with_workflow_logging("report_generator")
 async def report_generator_node(state: GraphState) -> Dict[str, Any]:
     """
     Report Generator Node: Creates a formal Google Doc summarizing the evaluation.
     """
-    logger.info("Report Generator Node: Creating Google Doc...")
+    logger.info("[REPORT] Generating evaluation report.")
     
     candidate = state.get("candidate")
     ranking = state.get("ranking")
+    scoring = state.get("scoring") or score_resume_evidence(state)
+    report = {
+        "candidate_summary": (state.get("resume_intelligence") or {}).get("candidate") or {},
+        "overall_score": scoring.get("overall_score"),
+        "score_mode": scoring.get("score_mode"),
+        "confidence": scoring.get("confidence"),
+        "components": scoring.get("components") or {},
+        "matching_skills": scoring.get("matched_keywords") or [],
+        "missing_skills": scoring.get("missing_keywords") or [],
+        "verified_links": scoring.get("verified_claims") or [],
+        "unverified_links": scoring.get("unverified_claims") or [],
+        "tool_evidence": state.get("tool_evidence") or [],
+        "strengths": list(getattr(state.get("technical_evaluation"), "technical_strengths", []) or []),
+        "weaknesses": scoring.get("missing_keywords") or [],
+        "inconsistencies": scoring.get("contradictions") or [],
+        "limitations": scoring.get("limitations") or [],
+        "summary": render_report_summary(state, scoring),
+    }
+    updates: Dict[str, Any] = {"report": report, "google_doc_status": {"status": "skipped", "reason": "disabled"}}
+    if not settings.ENABLE_GOOGLE_DOC_REPORT:
+        logger.info("[DOCS] document creation skipped: disabled")
+        return updates
     
     if candidate and ranking:
         try:
@@ -391,18 +459,26 @@ async def report_generator_node(state: GraphState) -> Dict[str, Any]:
             )
             
             if result.get("success") and result.get("report_url"):
-                return {"report_url": result.get("report_url")}
+                updates["report_url"] = result.get("report_url")
+                updates["google_doc_status"] = {"status": "created", "report_url": result.get("report_url")}
+                return updates
+            updates["google_doc_status"] = {"status": "failed", "error": result.get("error") or "Google Doc report was not created."}
         except Exception as e:
             logger.error(f"Report generator failed: {e}")
+            updates["google_doc_status"] = {"status": "failed", "error": str(e)}
             
-    return {"report_url": None}
+    return updates
 
 
+@with_workflow_logging("email_sender")
 async def email_sender_node(state: GraphState) -> Dict[str, Any]:
     """
     Email Sender Node: Notifies recruiter of the evaluation consensus.
     """
-    logger.info("Email Sender Node: Sending evaluation consensus report...")
+    logger.info("[GMAIL] Email sender node reached.")
+    if not settings.ENABLE_GMAIL_REPORT:
+        logger.info("[GMAIL] email delivery skipped: disabled")
+        return {"email_status": {"status": "skipped", "reason": "disabled"}}
     
     candidate = state.get("candidate")
     ranking = state.get("ranking")
@@ -429,13 +505,16 @@ async def email_sender_node(state: GraphState) -> Dict[str, Any]:
             )
             
             target_email = candidate.email
-            await email_tool.run(to_email=target_email, subject=subject, body=body)
+            result = await email_tool.run(to_email=target_email, subject=subject, body=body)
+            return {"email_status": result}
         except Exception as e:
             logger.error(f"Failed in email_sender_node node execution: {e}")
+            return {"email_status": {"status": "failed", "error": str(e)}}
             
-    return {}
+    return {"email_status": {"status": "skipped", "reason": "missing_candidate_or_ranking"}}
 
 
+@with_workflow_logging("recruiter_chat")
 async def recruiter_chat_node(state: GraphState) -> Dict[str, Any]:
     """
     Recruiter Chat Node: Generates conversational answers to recruiter queries.
@@ -532,6 +611,10 @@ def supervisor_router(state: GraphState) -> str:
     action = state.get("next_action")
     if action in ["parse", "resume_parser"]:
         return "resume_parser"
+    elif action == "resume_intelligence":
+        return "resume_intelligence"
+    elif action == "classify_links":
+        return "classify_links"
     elif action in ["tools", "tool_router", "evidence_builder"]:
         return "tool_router"
     elif action in ["evaluate", "evaluators", "evaluators_fan_out"]:
@@ -546,25 +629,22 @@ def supervisor_router(state: GraphState) -> str:
         return "__end__"
 
 
+@with_workflow_logging("evaluators_fan_out")
 async def evaluators_fan_out_node(state: GraphState) -> Dict[str, Any]:
     """
     Fan-out node: Runs all three evaluator nodes concurrently using asyncio.
     Collects their results and merges them into a single state update.
     """
-    import asyncio
-    logger.info("Evaluators Fan-Out: Running all three evaluators concurrently...")
-
-    tech_task = technical_evaluator_node(state)
-    verif_task = verification_evaluator_node(state)
-    match_task = job_matching_evaluator_node(state)
-
-    tech_result, verif_result, match_result = await asyncio.gather(tech_task, verif_task, match_task)
-
-    # Merge all three results into one state update
-    merged = {}
-    merged.update(tech_result)
-    merged.update(verif_result)
-    merged.update(match_result)
+    logger.info("[SCORING] Running evidence-based evaluator fan-out.")
+    scoring = score_resume_evidence(state)
+    merged = {
+        "scoring": scoring,
+        "score_mode": scoring["score_mode"],
+        "provider_used": "evidence_scoring",
+        "fallback_used": state.get("fallback_used", False) or (scoring["score_mode"] == "degraded_fallback"),
+    }
+    merged.update(build_evaluations_from_score(state, scoring))
+    logger.info("[SCORING] score_mode=%s confidence=%s score=%s", scoring["score_mode"], scoring["confidence"], scoring["overall_score"])
     return merged
 
 
@@ -574,8 +654,12 @@ async def ensure_scored_state(state: GraphState) -> GraphState:
     This does not invent scores; it reuses evidence, evaluator, and consensus nodes.
     """
     next_state = dict(state)
-    if not next_state.get("candidate"):
-        return next_state
+    if not next_state.get("resume_intelligence"):
+        next_state.update(await resume_intelligence_node(next_state))
+    if not next_state.get("classified_links"):
+        next_state.update(await classify_links_node(next_state))
+    if not next_state.get("verification_tasks"):
+        next_state.update(await tool_router_node(next_state))
     if next_state.get("evidence") is None:
         next_state.update(await evidence_builder_node(next_state))
     if not (
@@ -586,6 +670,10 @@ async def ensure_scored_state(state: GraphState) -> GraphState:
         next_state.update(await evaluators_fan_out_node(next_state))
     if not next_state.get("ranking"):
         next_state.update(await consensus_node(next_state))
+    if not next_state.get("report"):
+        next_state.update(await report_generator_node(next_state))
+    if next_state.get("email_status") is None:
+        next_state.update(await email_sender_node(next_state))
     return next_state
 
 # Initialize the StateGraph
@@ -595,6 +683,7 @@ workflow = StateGraph(GraphState)
 workflow.add_node("supervisor", supervisor_node)
 workflow.add_node("resume_parser", resume_parser_node)
 workflow.add_node("resume_intelligence", resume_intelligence_node)
+workflow.add_node("classify_links", classify_links_node)
 workflow.add_node("tool_router", tool_router_node)
 workflow.add_node("evidence_builder", evidence_builder_node)
 workflow.add_node("evaluators_fan_out", evaluators_fan_out_node)
@@ -612,6 +701,8 @@ workflow.add_conditional_edges(
     supervisor_router,
     {
         "resume_parser": "resume_parser",
+        "resume_intelligence": "resume_intelligence",
+        "classify_links": "classify_links",
         "tool_router": "tool_router",
         "evaluators_fan_out": "evaluators_fan_out",
         "consensus": "consensus",
@@ -621,19 +712,20 @@ workflow.add_conditional_edges(
     }
 )
 
-# Linear parsing: resume_parser -> resume_intelligence -> supervisor
+# Linear parsing and link intelligence
 workflow.add_edge("resume_parser", "resume_intelligence")
-workflow.add_edge("resume_intelligence", "supervisor")
+workflow.add_edge("resume_intelligence", "classify_links")
+workflow.add_edge("classify_links", "tool_router")
 
-# Tool verification: tool_router -> evidence_builder -> supervisor
+# Tool verification
 workflow.add_edge("tool_router", "evidence_builder")
-workflow.add_edge("evidence_builder", "supervisor")
+workflow.add_edge("evidence_builder", "evaluators_fan_out")
 
-# Evaluation: evaluators_fan_out -> consensus -> end
+# Evaluation: evaluators_fan_out -> consensus -> report -> optional email -> end
 workflow.add_edge("evaluators_fan_out", "consensus")
-workflow.add_edge("consensus", END)
+workflow.add_edge("consensus", "report_generator")
 workflow.add_edge("report_generator", "email_sender")
-workflow.add_edge("email_sender", "supervisor")
+workflow.add_edge("email_sender", END)
 
 # Chat: recruiter_chat -> supervisor
 workflow.add_edge("recruiter_chat", "supervisor")

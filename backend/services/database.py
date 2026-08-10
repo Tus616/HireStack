@@ -294,6 +294,8 @@ class DatabaseService:
             if value:
                 text = text.replace(value, "<redacted>")
         text = re.sub(r"mongodb(?:\+srv)?://[^\s,;]+", "mongodb://<redacted>", text)
+        text = re.sub(r"(?i)_mongodb\._tcp\.[a-z0-9.-]+", "_mongodb._tcp.<redacted>", text)
+        text = re.sub(r"(?i)\b[a-z0-9.-]+\.mongodb\.net\b", "<redacted>", text)
         text = re.sub(r"(?i)(password|passwd|pwd)=([^&\s,;]+)", r"\1=<redacted>", text)
         return text[:700]
 

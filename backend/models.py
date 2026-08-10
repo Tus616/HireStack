@@ -178,6 +178,16 @@ class AnonymousMigrationResult(BaseModel):
     already_migrated: bool = False
     counts: Dict[str, int] = Field(default_factory=dict)
 
+
+class CandidateProjectExtracted(BaseModel):
+    name: str = ""
+    description: str = ""
+    technologies: List[str] = Field(default_factory=list)
+    project_url: Optional[str] = None
+    repository_url: Optional[str] = None
+    impact: Optional[str] = None
+
+
 class Candidate(BaseModel):
     """
     Candidate model defining the core profile details of an applicant.
@@ -195,6 +205,7 @@ class Candidate(BaseModel):
     experience_years: float = Field(default=0.0, description="Total years of professional experience.")
     work_history: List[Dict[str, Any]] = Field(default_factory=list, description="Employment details (company, role, timeline).")
     education: List[Dict[str, Any]] = Field(default_factory=list, description="Education details (degree, major, school, year).")
+    projects: List[CandidateProjectExtracted] = Field(default_factory=list, description="List of projects extracted from the resume.")
     evaluations: Optional[Dict[str, Any]] = Field(default=None, description="Detailed AI evaluations attached to this candidate.")
 
 

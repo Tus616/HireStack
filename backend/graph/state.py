@@ -19,10 +19,25 @@ class GraphState(TypedDict):
     job_id: Optional[str]
     job_description: Optional[str]
     raw_resume_text: Optional[str]
+    pdf_result: Optional[Dict[str, Any]]
     
     # Structured representations
     candidate: Optional[Candidate]
     job: Optional[Job]
+    extracted_links: List[Dict[str, Any]]
+    classified_links: List[Dict[str, Any]]
+    resume_intelligence: Optional[Dict[str, Any]]
+    verification_tasks: List[Dict[str, Any]]
+    tool_results: List[Dict[str, Any]]
+    tool_evidence: List[Dict[str, Any]]
+    scoring: Optional[Dict[str, Any]]
+    score_mode: Optional[str]
+    fallback_reason: Optional[str]
+    fallback_used: Optional[bool]
+    provider_used: Optional[str]
+    report: Optional[Dict[str, Any]]
+    google_doc_status: Optional[Dict[str, Any]]
+    email_status: Optional[Dict[str, Any]]
     
     # Gathered and verified items
     evidence: Optional[List[Evidence]]
