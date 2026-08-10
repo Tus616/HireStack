@@ -260,38 +260,80 @@ class ProviderManager:
         # 1. Try Gemini providers sequentially
         for provider_idx in range(len(self.providers)):
             current_provider = self.providers[self.current_key_index]
+            curr_model = getattr(current_provider, "model_name", current_provider.__class__.__name__)
             for attempt in range(max_retries_per_key):
+                request_start_time = asyncio.get_running_loop().time()
+                logger.info(f"[LLM] Request start: provider=Gemini model={curr_model} timeout_seconds={provider_timeout} key_index={self.current_key_index} attempt={attempt+1}")
                 try:
                     # Execute call dynamically (generate or generate_structured)
                     if call_type == "text":
-                        return await asyncio.wait_for(current_provider.generate(*args, **kwargs), timeout=provider_timeout)
+                        result = await asyncio.wait_for(current_provider.generate(*args, **kwargs), timeout=provider_timeout)
                     elif call_type == "structured":
-                        return await asyncio.wait_for(current_provider.generate_structured(*args, **kwargs), timeout=provider_timeout)
+                        result = await asyncio.wait_for(current_provider.generate_structured(*args, **kwargs), timeout=provider_timeout)
+                    elapsed = asyncio.get_running_loop().time() - request_start_time
+                    logger.info(f"[LLM] Request success: provider=Gemini model={curr_model} key_index={self.current_key_index} attempt={attempt+1} elapsed_seconds={elapsed:.2f}")
+                    return result
+                except asyncio.TimeoutError as e:
+                    elapsed = asyncio.get_running_loop().time() - request_start_time
+                    logger.error(
+                        "[LLM] Request failed: exception=%s provider=%s model=%s key_index=%s timeout_seconds=%s elapsed_seconds=%.2f",
+                        type(e).__name__,
+                        "Gemini",
+                        curr_model,
+                        self.current_key_index,
+                        provider_timeout,
+                        elapsed,
+                    )
+                    if attempt < max_retries_per_key - 1:
+                        wait_time = backoff_factor ** attempt
+                        await asyncio.sleep(min(wait_time, 1.0))
                 except QuotaExceededError as e:
-                    logger.warning(f"Quota exceeded on Gemini key index {self.current_key_index}: {e}. Rotating key.")
+                    elapsed = asyncio.get_running_loop().time() - request_start_time
+                    logger.warning(f"[LLM] Request failed: exception={type(e).__name__} provider=Gemini model={curr_model} key_index={self.current_key_index} attempt={attempt+1} elapsed_seconds={elapsed:.2f} error={str(e)}. Rotating key.")
                     self.rotate_key()
                     break  # Break inner loop to try next key immediately
                 except Exception as e:
+                    elapsed = asyncio.get_running_loop().time() - request_start_time
                     wait_time = backoff_factor ** attempt
-                    logger.warning(f"Error on Gemini key index {self.current_key_index} (Attempt {attempt+1}/{max_retries_per_key}): {e}. Retrying in {wait_time}s...")
+                    logger.warning(f"[LLM] Request failed: exception={type(e).__name__} provider=Gemini model={curr_model} key_index={self.current_key_index} attempt={attempt+1} elapsed_seconds={elapsed:.2f} error={str(e)}. Retrying in {wait_time}s...")
                     if attempt < max_retries_per_key - 1:
                         await asyncio.sleep(min(wait_time, 1.0))
-            
-            # If we've exhausted retries on the current key and did not break due to quota, rotate for next provider iteration
-            self.rotate_key()
+            else:
+                # If we've exhausted retries on the current key and did not break due to quota, rotate for next provider iteration
+                self.rotate_key()
 
         # 2. Fall back to Groq if all Gemini keys fail
         if self.fallback_provider:
-            logger.error("All Gemini keys failed. Falling back to Groq Provider...")
+            logger.error("[LLM] All Gemini keys failed. Falling back to Groq Provider...")
+            fallback_model = getattr(self.fallback_provider, "model_name", self.fallback_provider.__class__.__name__)
             for attempt in range(max_retries_per_key):
+                request_start_time = asyncio.get_running_loop().time()
+                logger.info(f"[LLM] Request start: provider=Groq model={fallback_model} timeout_seconds={provider_timeout} attempt={attempt+1}")
                 try:
                     if call_type == "text":
-                        return await asyncio.wait_for(self.fallback_provider.generate(*args, **kwargs), timeout=provider_timeout)
+                        result = await asyncio.wait_for(self.fallback_provider.generate(*args, **kwargs), timeout=provider_timeout)
                     elif call_type == "structured":
-                        return await asyncio.wait_for(self.fallback_provider.generate_structured(*args, **kwargs), timeout=provider_timeout)
+                        result = await asyncio.wait_for(self.fallback_provider.generate_structured(*args, **kwargs), timeout=provider_timeout)
+                    elapsed = asyncio.get_running_loop().time() - request_start_time
+                    logger.info(f"[LLM] Request success: provider=Groq model={fallback_model} attempt={attempt+1} elapsed_seconds={elapsed:.2f}")
+                    return result
+                except asyncio.TimeoutError as e:
+                    elapsed = asyncio.get_running_loop().time() - request_start_time
+                    logger.error(
+                        "[LLM] Request failed: exception=%s provider=%s model=%s timeout_seconds=%s elapsed_seconds=%.2f",
+                        type(e).__name__,
+                        "Groq",
+                        fallback_model,
+                        provider_timeout,
+                        elapsed,
+                    )
+                    if attempt < max_retries_per_key - 1:
+                        wait_time = backoff_factor ** attempt
+                        await asyncio.sleep(min(wait_time, 1.0))
                 except Exception as e:
+                    elapsed = asyncio.get_running_loop().time() - request_start_time
                     wait_time = backoff_factor ** attempt
-                    logger.warning(f"Groq fallback attempt {attempt+1}/{max_retries_per_key} failed: {e}. Retrying in {wait_time}s...")
+                    logger.warning(f"[LLM] Request failed: exception={type(e).__name__} provider=Groq model={fallback_model} attempt={attempt+1} elapsed_seconds={elapsed:.2f} error={str(e)}. Retrying in {wait_time}s...")
                     if attempt < max_retries_per_key - 1:
                         await asyncio.sleep(min(wait_time, 1.0))
         
