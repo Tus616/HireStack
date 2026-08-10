@@ -1,5 +1,6 @@
 import unittest
 import asyncio
+import os
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -92,7 +93,7 @@ class MongoHealthTests(unittest.IsolatedAsyncioTestCase):
     async def test_dns_srv_failure_is_redacted_and_categorized(self):
         service = DatabaseService()
         error = ConfigurationError("The DNS query name does not exist: _mongodb._tcp.secret-cluster.mongodb.net")
-        uri = "mongodb+srv://REDACTED"
+        uri = os.getenv("MONGODB_URI", "")
         with patch.object(database_module.settings, "MONGODB_URI", uri), patch.object(database_module.settings, "MONGODB_DB_NAME", "redrob"), patch.object(database_module, "AsyncIOMotorClient", lambda *args, **kwargs: FakeClient(error=error)):
             await service.connect()
 
