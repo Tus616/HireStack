@@ -1,9 +1,11 @@
 import re
 import logging
+import asyncio
 from typing import Any, Dict
 import httpx
 from backend.tools.base import BaseTool
 from backend.config import settings
+from backend.tools.google_oauth import GoogleOAuthSetupRequired, build_google_services
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +28,22 @@ class GoogleDocsTool(BaseTool):
                 raise ValueError("Invalid Google Doc URL structure.")
                 
             doc_id = doc_id_match.group(1)
-            # Fetch the plain text exported version of the Doc
+            try:
+                text = await asyncio.to_thread(self._fetch_authenticated_doc_text, doc_id)
+                return {
+                    "doc_url": doc_url,
+                    "doc_id": doc_id,
+                    "extracted_text": text,
+                    "text_length": len(text),
+                    "success": True,
+                    "authenticated": True,
+                }
+            except GoogleOAuthSetupRequired as e:
+                logger.info("GoogleDocsTool using public export fallback because OAuth setup is incomplete: %s", e)
+            except Exception as e:
+                logger.warning("Google Docs API read failed; trying public export fallback: %s", e)
+
+            # Fetch the plain text exported version of the Doc for public links.
             export_url = f"https://docs.google.com/document/d/{doc_id}/export?format=txt"
             
             async with httpx.AsyncClient() as client:
@@ -39,7 +56,8 @@ class GoogleDocsTool(BaseTool):
                     "doc_id": doc_id,
                     "extracted_text": text,
                     "text_length": len(text),
-                    "success": True
+                    "success": True,
+                    "authenticated": False,
                 }
         except Exception as e:
             logger.error(f"GoogleDocsTool failed to load doc {doc_url}: {e}")
@@ -48,6 +66,21 @@ class GoogleDocsTool(BaseTool):
                 "error": str(e),
                 "success": False
             }
+
+    @staticmethod
+    def _fetch_authenticated_doc_text(doc_id: str) -> str:
+        docs_service = build_google_services(("docs",))["docs"]
+        document = docs_service.documents().get(documentId=doc_id).execute()
+        chunks = []
+        for element in document.get("body", {}).get("content", []):
+            paragraph = element.get("paragraph")
+            if not paragraph:
+                continue
+            for run in paragraph.get("elements", []):
+                text_run = run.get("textRun")
+                if text_run:
+                    chunks.append(text_run.get("content", ""))
+        return "".join(chunks)
 
 
 class GoogleDocsWriterTool(BaseTool):
@@ -73,10 +106,8 @@ class GoogleDocsWriterTool(BaseTool):
             }
         
         try:
-            from backend.tools.email import _build_google_services
-            
             def _create_and_share_doc():
-                services = _build_google_services()
+                services = build_google_services(("docs", "drive"))
                 docs_service = services["docs"]
                 drive_service = services["drive"]
                 
