@@ -4,7 +4,10 @@ from unittest.mock import patch
 from backend.services.llm import LLMProviderError, ProviderManager
 
 
+import pytest
+
 class HangingProvider:
+    model_name = "test-model"
     async def generate(self, *args, **kwargs):
         import asyncio
         await asyncio.sleep(5)
@@ -17,6 +20,7 @@ class HangingProvider:
 
 
 class FailingProvider:
+    model_name = "test-model"
     async def generate(self, *args, **kwargs):
         raise LLMProviderError("gemini unavailable")
 
@@ -25,6 +29,7 @@ class FailingProvider:
 
 
 class SuccessfulGroqProvider:
+    model_name = "test-model"
     async def generate(self, *args, **kwargs):
         return "groq response"
 
@@ -33,6 +38,7 @@ class SuccessfulGroqProvider:
 
 
 class FailingGroqProvider:
+    model_name = "test-model"
     async def generate(self, *args, **kwargs):
         raise LLMProviderError("groq unavailable")
 
@@ -40,6 +46,7 @@ class FailingGroqProvider:
         raise LLMProviderError("groq unavailable")
 
 
+@pytest.mark.filterwarnings(r"ignore:.*google\.generativeai.*:FutureWarning")
 class LLMProviderFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_gemini_failure_uses_groq_fallback(self):
         manager = ProviderManager()
