@@ -8,7 +8,7 @@ from backend.models import JobMatchEvaluation, Ranking, SkillMatch, TechnicalEva
 from backend.services.llm import extract_structured_json_payload
 
 
-class ResumeScoringFlowTests(unittest.TestCase):
+class ResumeScoringFlowTests(unittest.IsolatedAsyncioTestCase):
     def score_state(self, score):
         return {
             "ranking": Ranking(final_score=score, rank_tier="Generated", confidence=0.8, reason=f"Score {score} feedback."),
@@ -92,18 +92,22 @@ class ResumeScoringFlowTests(unittest.TestCase):
     def test_weak_resume_score_derives_low_tier(self):
         self.assertEqual(public_resume_score_payload(self.score_state(34))["matchTier"], "Low")
 
-    def test_deterministic_fallback_result_is_terminal_success_payload(self):
-        state = deterministic_resume_score_state(
+    async def test_deterministic_fallback_result_is_terminal_success_payload(self):
+        state = await deterministic_resume_score_state(
             "Python Django PostgreSQL API developer",
             "Looking for Python API PostgreSQL experience",
             ["AI evaluation timed out. Deterministic fallback was used."],
         )
         payload = public_resume_score_payload(state)
+        
+        import inspect
+        self.assertIsInstance(state, dict)
+        self.assertFalse(inspect.isawaitable(state))
 
         self.assertEqual(payload["providerUsed"], "deterministic")
         self.assertTrue(payload["fallbackUsed"])
         self.assertGreater(payload["score"], 0)
-        self.assertIn("Deterministic fallback score", payload["feedback"])
+        self.assertIn("Fallback score", payload["feedback"])
         self.assertEqual(payload["warnings"], ["AI evaluation timed out. Deterministic fallback was used."])
 
 
