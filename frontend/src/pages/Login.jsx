@@ -16,6 +16,8 @@ function friendlyAuthError(error) {
   if (code.includes('weak-password')) return 'Choose a stronger password.';
   if (code.includes('invalid-email')) return 'Enter a valid email address.';
   if (code.includes('operation-not-allowed')) return 'Google sign-in is not enabled for this Firebase project.';
+  if (error?.response?.data?.detail?.code === 'OTP_DELIVERY_FAILED') return 'Account created, but the verification email could not be sent. Try resending the OTP.';
+  if (error?.response?.data?.detail?.code === 'OTP_RATE_LIMITED') return 'Please wait before requesting another verification code.';
   if (error?.response?.status === 503) return 'Authentication backend is temporarily unavailable.';
   return 'Authentication failed. Please try again.';
 }
@@ -37,13 +39,19 @@ export default function Login() {
   const [mode, setMode] = useState('signin');
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [resetLoading, setResetLoading] = useState(false);
   const [error, setError] = useState('');
-  const { login, register, loginWithGoogle, refreshAppUser, isFirebaseConfigured, firebaseConfigError } = useAuth();
+  const [notice, setNotice] = useState('');
+  const { login, register, loginWithGoogle, refreshAppUser, startEmailOtp, resetPassword, isFirebaseConfigured, firebaseConfigError } = useAuth();
   const navigate = useNavigate();
 
   const routeCandidate = (user, isSignup) => {
     if (user?.role !== 'candidate') {
       setError('This account is not registered as a Candidate account. Please use HR Login if this is an HR account.');
+      return;
+    }
+    if (user?.email && (user?.signup_status === 'pending_verification' || user?.email_verified === false)) {
+      navigate('/verify-email', { replace: true, state: { email: user.email, returnTo: '/candidate/settings?onboarding=1&section=profile' } });
       return;
     }
     if (isSignup || user?.onboarding_completed === false) {
@@ -56,11 +64,15 @@ export default function Login() {
   const handleLogin = async (event) => {
     event.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
 
     try {
       if (mode === 'register') {
         await register(email, password);
+        await startEmailOtp();
+        navigate('/verify-email', { replace: true, state: { email, returnTo: '/candidate/settings?onboarding=1&section=profile' } });
+        return;
       } else {
         await login(email, password);
       }
@@ -76,6 +88,7 @@ export default function Login() {
 
   const handleGoogle = async () => {
     setError('');
+    setNotice('');
     setGoogleLoading(true);
     try {
       await loginWithGoogle();
@@ -85,6 +98,24 @@ export default function Login() {
       setError(friendlyAuthError(err));
     } finally {
       setGoogleLoading(false);
+    }
+  };
+
+  const handleResetPassword = async () => {
+    setError('');
+    setNotice('');
+    if (!email.trim()) {
+      setError('Enter your email address first.');
+      return;
+    }
+    setResetLoading(true);
+    try {
+      await resetPassword(email.trim());
+      setNotice('If an account exists for that email, a password reset link has been sent.');
+    } catch (err) {
+      setError(friendlyAuthError(err));
+    } finally {
+      setResetLoading(false);
     }
   };
 
@@ -112,6 +143,11 @@ export default function Login() {
             {error}
           </div>
         )}
+        {notice && (
+          <div className="mb-6 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-center text-sm text-emerald-300">
+            {notice}
+          </div>
+        )}
 
         <form onSubmit={handleLogin} className="space-y-5">
           <div>
@@ -128,7 +164,14 @@ export default function Login() {
           </div>
 
           <div>
-            <label className="block text-sm font-medium text-zinc-300 mb-1.5">Password</label>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="block text-sm font-medium text-zinc-300">Password</label>
+              {mode === 'signin' && (
+                <button type="button" onClick={handleResetPassword} disabled={resetLoading || !isFirebaseConfigured} className="text-xs text-brand-300 hover:text-brand-200 disabled:text-zinc-600">
+                  {resetLoading ? 'Sending...' : 'Forgot password?'}
+                </button>
+              )}
+            </div>
             <input
               type="password"
               value={password}
@@ -142,7 +185,7 @@ export default function Login() {
 
           <button
             type="submit"
-            disabled={loading || googleLoading || !isFirebaseConfigured}
+            disabled={loading || googleLoading || resetLoading || !isFirebaseConfigured}
             className="w-full bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white py-3 rounded-xl font-medium flex items-center justify-center transition-colors shadow-lg shadow-brand-500/20 mt-6"
           >
             {loading ? <Loader2 className="w-5 h-5 animate-spin" /> : mode === 'register' ? 'Create Account' : 'Sign In'}
@@ -156,7 +199,7 @@ export default function Login() {
         <button
           type="button"
           onClick={handleGoogle}
-          disabled={loading || googleLoading || !isFirebaseConfigured}
+          disabled={loading || googleLoading || resetLoading || !isFirebaseConfigured}
           className="flex w-full items-center justify-center gap-3 rounded-xl border border-zinc-700 bg-white px-4 py-3 font-medium text-zinc-900 transition-colors hover:bg-zinc-100 focus:outline-none focus:ring-2 focus:ring-brand-500/60 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {googleLoading ? <Loader2 className="h-5 w-5 animate-spin" /> : <GoogleIcon />}

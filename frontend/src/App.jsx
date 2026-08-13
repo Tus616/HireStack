@@ -2,6 +2,7 @@ import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useParams } from 'react-router-dom';
 import Landing from './pages/Landing';
 import Login from './pages/Login';
+import VerifyEmail from './pages/VerifyEmail';
 import Dashboard from './pages/hr/Dashboard';
 import CreateJob from './pages/hr/CreateJob';
 import Leaderboard from './pages/hr/Leaderboard';
@@ -63,6 +64,9 @@ const ProtectedRoute = ({ children, requireRole }) => {
   }
 
   if (!isAuthenticated) return <Navigate to={requireRole === 'hr' ? '/hr/login' : '/login'} replace />;
+  if (user?.email && (user?.signup_status === 'pending_verification' || user?.email_verified === false)) {
+    return <Navigate to="/verify-email" replace state={{ email: user?.email, returnTo: requireRole === 'hr' ? '/hr' : '/candidate/settings?onboarding=1&section=profile' }} />;
+  }
   if (requireRole === 'hr' && user?.role === 'candidate') return <Navigate to="/hr/login" replace />;
   if (requireRole && user?.role !== requireRole && !(requireRole === 'hr' && user?.role === 'admin')) {
     return <Navigate to="/login" replace />;
@@ -89,6 +93,7 @@ function App() {
         <Routes>
           <Route path="/" element={<Landing />} />
           <Route path="/login" element={<Login />} />
+          <Route path="/verify-email" element={<VerifyEmail />} />
           <Route path="/hr/login" element={<HrAuth mode="login" />} />
           <Route path="/hr/signup" element={<HrAuth mode="signup" />} />
           

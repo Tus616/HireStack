@@ -324,6 +324,8 @@ class DatabaseService:
                 await self.db.app_users.create_index("firebase_uid", unique=True)
                 await self.db.app_users.create_index("normalized_email")
                 await self.db.app_users.create_index([("firebase_uid", 1), ("candidate_settings.resume.storage_key", 1)])
+                await self.db.email_otps.create_index([("email", 1), ("purpose", 1), ("created_at", -1)])
+                await self.db.email_otps.create_index("expires_at", expireAfterSeconds=3600)
                 await self.db.legacy_candidate_session_claims.create_index("legacy_session_id", unique=True)
                 # Candidates: Unique index on email
                 await self.db.candidates.create_index("email", unique=True)
@@ -528,12 +530,15 @@ class DatabaseService:
                 )
                 has_hr_picture = bool(((hr_settings or {}).get("profile_picture") or {}).get("storage_key"))
                 photo_url = existing.get("photo_url") if has_hr_picture else (principal.photo_url or "")
+            provider_verified = bool(principal.email_verified and principal.provider in {"google.com", "oidc.google"})
+            email_verified = bool(existing.get("email_verified") or provider_verified)
             update = {
                 "email": principal.email,
                 "normalized_email": normalized_email,
                 "display_name": display_name,
                 "photo_url": photo_url,
-                "email_verified": principal.email_verified,
+                "email_verified": email_verified,
+                "signup_status": "verified" if email_verified else existing.get("signup_status", "pending_verification"),
                 "auth_provider": principal.provider,
                 "last_login_at": now,
                 "updated_at": now,
@@ -544,6 +549,7 @@ class DatabaseService:
             return AppUser(**existing)
 
         role = self.resolve_initial_role(principal)
+        provider_verified = bool(principal.email_verified and principal.provider in {"google.com", "oidc.google"})
         user = AppUser(
             firebase_uid=principal.uid,
             email=principal.email,
@@ -551,7 +557,8 @@ class DatabaseService:
             display_name=principal.display_name,
             photo_url=principal.photo_url,
             role=role,
-            email_verified=principal.email_verified,
+            email_verified=provider_verified,
+            signup_status="verified" if provider_verified else "pending_verification",
             auth_provider=principal.provider,
             created_at=now,
             updated_at=now,
@@ -584,7 +591,8 @@ class DatabaseService:
             "display_name": display_name,
             "photo_url": principal.photo_url,
             "role": role,
-            "email_verified": principal.email_verified,
+            "email_verified": bool(principal.email_verified and principal.provider in {"google.com", "oidc.google"}),
+            "signup_status": "verified" if bool(principal.email_verified and principal.provider in {"google.com", "oidc.google"}) else "pending_verification",
             "auth_provider": principal.provider,
             "last_login_at": now,
             "updated_at": now,
@@ -661,6 +669,8 @@ class DatabaseService:
                 email=doc.get("email"),
                 role=doc.get("role", "candidate"),
                 email_verified=bool(doc.get("email_verified", False)),
+                phone_verified=bool(doc.get("phone_verified", False)),
+                signup_status=doc.get("signup_status", "pending_verification"),
                 auth_provider=doc.get("auth_provider"),
                 created_at=doc.get("created_at"),
             ),

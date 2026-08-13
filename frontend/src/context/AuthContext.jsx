@@ -6,6 +6,9 @@ import {
   signInWithPopup,
   signInWithEmailAndPassword,
   signOut,
+  browserLocalPersistence,
+  setPersistence,
+  sendPasswordResetEmail,
 } from 'firebase/auth';
 import api from '../lib/api';
 import { auth, firebaseConfigError, isFirebaseConfigured } from '../lib/firebase';
@@ -63,6 +66,10 @@ export function AuthProvider({ children }) {
       return undefined;
     }
 
+    setPersistence(auth, browserLocalPersistence).catch((error) => {
+      console.error('Firebase persistence setup failed:', error);
+    });
+
     return onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (!user) {
@@ -81,6 +88,22 @@ export function AuthProvider({ children }) {
     });
   }, [migrateLegacyCandidateSession, refreshAppUser]);
 
+  const startEmailOtp = useCallback(async () => {
+    const response = await api.post('/api/v1/auth/start-email-otp');
+    return response.data;
+  }, []);
+
+  const resendEmailOtp = useCallback(async (email) => {
+    const response = await api.post('/api/v1/auth/resend-email-otp', { email });
+    return response.data;
+  }, []);
+
+  const verifyEmailOtp = useCallback(async (email, otp) => {
+    const response = await api.post('/api/v1/auth/verify-email-otp', { email, otp });
+    await refreshAppUser();
+    return response.data;
+  }, [refreshAppUser]);
+
   const login = useCallback(async (email, password) => {
     if (!auth) throw new Error(firebaseConfigError || 'Firebase authentication is not configured.');
     await signInWithEmailAndPassword(auth, email, password);
@@ -96,6 +119,11 @@ export function AuthProvider({ children }) {
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
     await signInWithPopup(auth, provider);
+  }, []);
+
+  const resetPassword = useCallback(async (email) => {
+    if (!auth) throw new Error(firebaseConfigError || 'Firebase authentication is not configured.');
+    await sendPasswordResetEmail(auth, email);
   }, []);
 
   const logout = useCallback(async () => {
@@ -121,11 +149,15 @@ export function AuthProvider({ children }) {
     login,
     register,
     loginWithGoogle,
+    resetPassword,
     logout,
     refreshAppUser,
+    startEmailOtp,
+    resendEmailOtp,
+    verifyEmailOtp,
     migrateLegacyCandidateSession,
     skipLegacyMigration,
-  }), [firebaseUser, appUser, loading, migrationStatus, pendingLegacyMigration, migrationError, login, register, loginWithGoogle, logout, refreshAppUser, migrateLegacyCandidateSession, skipLegacyMigration]);
+  }), [firebaseUser, appUser, loading, migrationStatus, pendingLegacyMigration, migrationError, login, register, loginWithGoogle, resetPassword, logout, refreshAppUser, startEmailOtp, resendEmailOtp, verifyEmailOtp, migrateLegacyCandidateSession, skipLegacyMigration]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

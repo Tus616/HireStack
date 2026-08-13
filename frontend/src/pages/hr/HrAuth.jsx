@@ -29,6 +29,8 @@ function friendlyHrAuthError(error) {
   if (code.includes('operation-not-allowed')) return 'Google sign-in is not enabled for this Firebase project.';
   if (code.includes('weak-password')) return 'Choose a stronger password.';
   if (code.includes('email-already-in-use')) return 'An account already exists for this email.';
+  if (error?.response?.data?.detail?.code === 'OTP_DELIVERY_FAILED') return 'Account created, but the verification email could not be sent. Try resending the OTP.';
+  if (error?.response?.data?.detail?.code === 'OTP_RATE_LIMITED') return 'Please wait before requesting another verification code.';
   return 'Authentication failed. Please try again.';
 }
 
@@ -54,7 +56,7 @@ export default function HrAuth({ mode = 'login' }) {
   });
   const [loading, setLoading] = useState('');
   const [error, setError] = useState('');
-  const { login, register, loginWithGoogle, refreshAppUser, isFirebaseConfigured, firebaseConfigError } = useAuth();
+  const { login, register, loginWithGoogle, refreshAppUser, startEmailOtp, isFirebaseConfigured, firebaseConfigError } = useAuth();
   const navigate = useNavigate();
 
   const registerHrProfile = async () => {
@@ -71,6 +73,10 @@ export default function HrAuth({ mode = 'login' }) {
     const roleError = verifyHrRole(user);
     if (roleError) {
       setError(roleError);
+      return false;
+    }
+    if (user?.email && (user?.signup_status === 'pending_verification' || user?.email_verified === false)) {
+      navigate('/verify-email', { replace: true, state: { email: user.email, returnTo: '/hr/settings?section=profile' } });
       return false;
     }
     navigate(newSignup ? '/hr/settings?section=profile' : '/hr', { replace: true });
@@ -99,6 +105,9 @@ export default function HrAuth({ mode = 'login' }) {
       if (isSignup) {
         await register(form.email, form.password);
         await registerHrProfile();
+        await startEmailOtp();
+        navigate('/verify-email', { replace: true, state: { email: form.email, returnTo: '/hr/settings?section=profile' } });
+        return;
       } else {
         await login(form.email, form.password);
       }

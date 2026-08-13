@@ -68,6 +68,20 @@ class Settings(BaseSettings):
     ALLOW_ANONYMOUS_SESSION_MIGRATION: bool = True
     FIREBASE_HR_EMAILS: str = ""
     REQUIRE_HR_EMAIL_VERIFICATION: bool = False
+    EMAIL_OTP_HASH_SECRET: str = ""
+    EMAIL_OTP_TTL_SECONDS: int = 300
+    EMAIL_OTP_MAX_ATTEMPTS: int = 5
+    EMAIL_OTP_RESEND_COOLDOWN_SECONDS: int = 60
+    EMAIL_OTP_MAX_RESENDS: int = 5
+
+    # Transactional email. Prefer SMTP env vars in production; Gmail API remains
+    # available through the existing EmailTool when configured.
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM_EMAIL: str = ""
+    SMTP_USE_TLS: bool = True
 
     # Gemini API Keys (rotated on quota exhaustion)
     GEMINI_API_KEY_1: str = ""
@@ -97,6 +111,7 @@ class Settings(BaseSettings):
     ENABLE_EXTERNAL_TOOL_WRITES: bool = False
     GOOGLE_REDIRECT_URI: str = "http://localhost:8000/auth/google/callback"
     FRONTEND_URL: str = "http://localhost:5173"
+    CORS_ALLOWED_ORIGINS: str = ""
     PENDING_EVALUATION_TTL_MINUTES: int = 30
 
     # Candidate Project Intake
@@ -168,6 +183,16 @@ class Settings(BaseSettings):
     @property
     def firebase_hr_emails(self) -> List[str]:
         return [email.strip().lower() for email in self.FIREBASE_HR_EMAILS.split(",") if email.strip()]
+
+    @property
+    def cors_allowed_origins(self) -> List[str]:
+        origins = [
+            self.FRONTEND_URL.strip(),
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ]
+        origins.extend(origin.strip() for origin in self.CORS_ALLOWED_ORIGINS.split(",") if origin.strip())
+        return list(dict.fromkeys(origin for origin in origins if origin))
 
     @property
     def mongodb_effective_uri(self) -> str:

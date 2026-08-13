@@ -59,6 +59,8 @@ async def get_authenticated_user(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive.")
         principal.role = user.role
         principal.email_verified = user.email_verified
+        principal.phone_verified = user.phone_verified
+        principal.signup_status = user.signup_status
         principal.display_name = user.display_name or principal.display_name
         principal.photo_url = user.photo_url or principal.photo_url
         principal.onboarding_completed = bool(user.onboarding_completed)
@@ -74,12 +76,22 @@ async def get_authenticated_user(
 async def get_candidate_user(principal: AuthenticatedPrincipal = Depends(get_authenticated_user)) -> AuthenticatedPrincipal:
     if principal.role not in {"candidate"}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Candidate access required.")
+    if principal.provider in {"password", "email"} and principal.email and not principal.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "EMAIL_VERIFICATION_REQUIRED", "message": "Email verification required."},
+        )
     return principal
 
 
 async def get_hr_user(principal: AuthenticatedPrincipal = Depends(get_authenticated_user)) -> AuthenticatedPrincipal:
     if principal.role not in {"hr", "admin"}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="HR access required.")
+    if principal.provider in {"password", "email"} and principal.email and not principal.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "EMAIL_VERIFICATION_REQUIRED", "message": "Email verification required."},
+        )
     if settings.REQUIRE_HR_EMAIL_VERIFICATION and not principal.email_verified:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Verified HR email required.")
     return principal

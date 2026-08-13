@@ -26,15 +26,20 @@ api.interceptors.response.use(
       originalRequest.headers.Authorization = `Bearer ${token}`;
       return api(originalRequest);
     }
-    const authPage = ['/login', '/hr/login', '/hr/signup'].includes(window.location.pathname);
+    const authPage = ['/login', '/hr/login', '/hr/signup', '/verify-email'].includes(window.location.pathname);
+    const detail = error.response?.data?.detail;
+    const code = typeof detail === 'object' && detail !== null ? detail.code : undefined;
+    if (error.response?.status === 403 && code === 'EMAIL_VERIFICATION_REQUIRED' && !authPage) {
+      window.location.href = '/verify-email';
+      return Promise.reject(error);
+    }
     if (error.response && (error.response.status === 401 || error.response.status === 403) && !authPage) {
       window.location.href = window.location.pathname.startsWith('/hr') ? '/hr/login' : '/login';
     }
     if (error.response?.status === 503) {
-      const detail = error.response.data?.detail;
-      const code = typeof detail === 'object' && detail !== null ? detail.code : undefined;
+      const serviceCode = typeof detail === 'object' && detail !== null ? detail.code : undefined;
       const message = typeof detail === 'string' ? detail : detail?.message;
-      const databaseBacked = code === 'DATABASE_UNAVAILABLE'
+      const databaseBacked = serviceCode === 'DATABASE_UNAVAILABLE'
         || /database|persistence/i.test(message || '');
       if (databaseBacked) {
         error.response.data.detail = {

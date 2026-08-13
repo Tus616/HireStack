@@ -48,6 +48,12 @@ from backend.services.project_storage import (
     UnsupportedProjectFileError,
     sanitize_filename,
 )
+from backend.services.email_otp import (
+    EmailOtpError,
+    create_and_send_signup_otp,
+    normalize_email,
+    verify_signup_otp,
+)
 from backend.services.pending_resume_evaluations import (
     PendingEvaluationAlreadyUsed,
     PendingEvaluationError,
@@ -285,10 +291,10 @@ from fastapi.middleware.cors import CORSMiddleware
 # Configure CORS for the frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows all origins for development
+    allow_origins=settings.cors_allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],  # Allows all methods
-    allow_headers=["*"],  # Allows all headers
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # ========================================================
@@ -337,6 +343,24 @@ class HrRegistrationRequest(BaseModel):
     full_name: str = Field(..., min_length=1, max_length=120)
     company: str = Field(..., min_length=1, max_length=160)
     title: str = Field(..., min_length=1, max_length=120)
+
+
+class EmailOtpRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+
+
+class VerifyEmailOtpRequest(EmailOtpRequest):
+    otp: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
+class EmailOtpPublicResponse(BaseModel):
+    success: bool
+    email: str
+    message: str
+    expires_at: Optional[datetime] = None
+    cooldown_seconds: Optional[int] = None
+    email_verified: bool = False
+    signup_status: str = "pending_verification"
 
 class ChatRequest(BaseModel):
     session_id: str
@@ -1138,8 +1162,95 @@ async def get_auth_me(current_user: AuthenticatedPrincipal = Depends(get_authent
         photo_url=current_user.photo_url,
         role=current_user.role,
         email_verified=current_user.email_verified,
+        phone_verified=current_user.phone_verified,
+        signup_status=current_user.signup_status,
         onboarding_completed=current_user.onboarding_completed,
     )
+
+
+def _otp_http_error(exc: EmailOtpError) -> HTTPException:
+    return safe_error(
+        getattr(exc, "status_code", status.HTTP_400_BAD_REQUEST),
+        getattr(exc, "code", "OTP_INVALID"),
+        getattr(exc, "public_message", "Verification code could not be accepted."),
+    )
+
+
+@app.post(f"{settings.API_V1_STR}/auth/start-email-otp", response_model=EmailOtpPublicResponse, tags=["Authentication"])
+async def start_email_otp(
+    request: Request,
+    current_user: AuthenticatedPrincipal = Depends(get_authenticated_user),
+):
+    if not current_user.email:
+        raise safe_error(status.HTTP_400_BAD_REQUEST, "EMAIL_REQUIRED", "A valid email is required.")
+    try:
+        db_service.require_ready()
+        await db_service.db.app_users.update_one(
+            {"firebase_uid": current_user.uid},
+            {
+                "$set": {
+                    "email_verified": False,
+                    "signup_status": "pending_verification",
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
+        )
+        result = await create_and_send_signup_otp(
+            db_service.db,
+            current_user.email,
+            request_ip=request.client.host if request.client else "",
+        )
+        return EmailOtpPublicResponse(
+            success=True,
+            email=result["email"],
+            expires_at=result["expires_at"],
+            cooldown_seconds=result["cooldown_seconds"],
+            message="Verification code sent.",
+        )
+    except EmailOtpError as exc:
+        raise _otp_http_error(exc)
+
+
+@app.post(f"{settings.API_V1_STR}/auth/resend-email-otp", response_model=EmailOtpPublicResponse, tags=["Authentication"])
+async def resend_email_otp(payload: EmailOtpRequest, request: Request):
+    db_service.require_ready()
+    email = normalize_email(payload.email)
+    user_doc = await db_service.db.app_users.find_one({"normalized_email": email}) if db_service.db is not None else None
+    if not user_doc:
+        return EmailOtpPublicResponse(success=True, email=email, message="If the account exists, a verification code was sent.")
+    if user_doc.get("email_verified"):
+        return EmailOtpPublicResponse(
+            success=True,
+            email=email,
+            email_verified=True,
+            signup_status="verified",
+            message="Email is already verified.",
+        )
+    try:
+        result = await create_and_send_signup_otp(
+            db_service.db,
+            email,
+            request_ip=request.client.host if request.client else "",
+        )
+        return EmailOtpPublicResponse(
+            success=True,
+            email=result["email"],
+            expires_at=result["expires_at"],
+            cooldown_seconds=result["cooldown_seconds"],
+            message="Verification code sent.",
+        )
+    except EmailOtpError as exc:
+        raise _otp_http_error(exc)
+
+
+@app.post(f"{settings.API_V1_STR}/auth/verify-email-otp", response_model=EmailOtpPublicResponse, tags=["Authentication"])
+async def verify_email_otp(payload: VerifyEmailOtpRequest):
+    try:
+        db_service.require_ready()
+        result = await verify_signup_otp(db_service.db, payload.email, payload.otp)
+        return EmailOtpPublicResponse(success=True, message="Email verified.", **result)
+    except EmailOtpError as exc:
+        raise _otp_http_error(exc)
 
 
 @app.post(f"{settings.API_V1_STR}/auth/hr/register", response_model=AuthenticatedUserPublic, tags=["Authentication"])
@@ -1165,6 +1276,8 @@ async def register_hr_account(
         photo_url=user.photo_url,
         role=user.role,
         email_verified=user.email_verified,
+        phone_verified=user.phone_verified,
+        signup_status=user.signup_status,
         onboarding_completed=user.onboarding_completed,
     )
 

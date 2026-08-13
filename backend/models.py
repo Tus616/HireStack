@@ -27,6 +27,12 @@ class AppUser(BaseModel):
     photo_url: Optional[str] = None
     role: UserRole = "candidate"
     email_verified: bool = False
+    phone_verified: bool = False
+    signup_status: str = "pending_verification"
+    phone_verified: bool = False
+    signup_status: str = "pending_verification"
+    phone_verified: bool = False
+    signup_status: str = "pending_verification"
     auth_provider: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -43,6 +49,8 @@ class AuthenticatedUserPublic(BaseModel):
     photo_url: Optional[str] = None
     role: UserRole = "candidate"
     email_verified: bool = False
+    phone_verified: bool = False
+    signup_status: str = "pending_verification"
     onboarding_completed: bool = False
 
 
@@ -107,6 +115,10 @@ class CandidateAccountInfoPublic(BaseModel):
     email: Optional[EmailStr] = None
     role: UserRole = "candidate"
     email_verified: bool = False
+    phone_verified: bool = False
+    signup_status: str = "pending_verification"
+    phone_verified: bool = False
+    signup_status: str = "pending_verification"
     auth_provider: Optional[str] = None
     created_at: Optional[datetime] = None
 
