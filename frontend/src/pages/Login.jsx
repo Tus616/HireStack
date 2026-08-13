@@ -10,14 +10,16 @@ function friendlyAuthError(error) {
   if (code.includes('popup-closed-by-user')) return 'Google sign-in was closed before it finished.';
   if (code.includes('popup-blocked')) return 'Google sign-in popup was blocked. Allow popups for this site and retry.';
   if (code.includes('account-exists-with-different-credential')) return 'An account already exists with another sign-in method. Use that method first.';
+  if (code.includes('unauthorized-domain')) return 'This domain is not authorized for Firebase sign-in.';
   if (code.includes('network-request-failed')) return 'Authentication network request failed. Check your connection and Firebase configuration, then retry.';
   if (code.includes('email-already-in-use')) return 'An account already exists for this email.';
   if (code.includes('invalid-credential') || code.includes('wrong-password') || code.includes('user-not-found')) return 'Invalid email or password.';
   if (code.includes('weak-password')) return 'Choose a stronger password.';
   if (code.includes('invalid-email')) return 'Enter a valid email address.';
   if (code.includes('operation-not-allowed')) return 'Google sign-in is not enabled for this Firebase project.';
-  if (error?.response?.data?.detail?.code === 'OTP_DELIVERY_FAILED') return 'Account created, but the verification email could not be sent. Try resending the OTP.';
+  if (error?.response?.data?.detail?.code === 'OTP_DELIVERY_FAILED') return 'Verification email could not be sent. Try resending the OTP.';
   if (error?.response?.data?.detail?.code === 'OTP_RATE_LIMITED') return 'Please wait before requesting another verification code.';
+  if (error?.response?.data?.detail?.code === 'ACCOUNT_EXISTS') return 'An account already exists for this email.';
   if (error?.response?.status === 503) return 'Authentication backend is temporarily unavailable.';
   return 'Authentication failed. Please try again.';
 }
@@ -42,7 +44,7 @@ export default function Login() {
   const [resetLoading, setResetLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const { login, register, loginWithGoogle, refreshAppUser, startEmailOtp, resetPassword, isFirebaseConfigured, firebaseConfigError } = useAuth();
+  const { login, loginWithGoogle, refreshAppUser, startEmailOtp, resetPassword, isFirebaseConfigured, firebaseConfigError } = useAuth();
   const navigate = useNavigate();
 
   const routeCandidate = (user, isSignup) => {
@@ -69,9 +71,14 @@ export default function Login() {
 
     try {
       if (mode === 'register') {
-        await register(email, password);
-        await startEmailOtp();
-        navigate('/verify-email', { replace: true, state: { email, returnTo: '/candidate/settings?onboarding=1&section=profile' } });
+        await startEmailOtp({ email, role: 'candidate' });
+        navigate('/verify-email', {
+          replace: true,
+          state: {
+            signup: { email, password, role: 'candidate' },
+            returnTo: '/candidate/settings?onboarding=1&section=profile',
+          },
+        });
         return;
       } else {
         await login(email, password);

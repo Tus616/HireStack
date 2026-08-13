@@ -31,12 +31,26 @@ class EmailOtpDeliveryFailed(EmailOtpError):
     public_message = "Verification email could not be sent. Please try again later."
 
 
+class EmailOtpExpired(EmailOtpError):
+    status_code = 400
+    code = "OTP_EXPIRED"
+    public_message = "Verification code expired."
+
+
 def normalize_email(email: str) -> str:
     return (email or "").strip().lower()
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def ensure_utc(value: Optional[datetime]) -> datetime:
+    if value is None:
+        return _now()
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _otp_hash(email: str, otp: str) -> str:
@@ -49,7 +63,7 @@ def generate_otp() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
-async def create_and_send_signup_otp(db, email: str, *, request_ip: str = "") -> Dict[str, Any]:
+async def create_and_send_signup_otp(db, email: str, *, signup_metadata: Optional[Dict[str, Any]] = None, request_ip: str = "") -> Dict[str, Any]:
     normalized_email = normalize_email(email)
     if not normalized_email or "@" not in normalized_email:
         raise EmailOtpError()
@@ -60,7 +74,7 @@ async def create_and_send_signup_otp(db, email: str, *, request_ip: str = "") ->
         sort=[("created_at", -1)],
     )
     if latest and not latest.get("used"):
-        seconds_since = (now - latest.get("created_at", now)).total_seconds()
+        seconds_since = (now - ensure_utc(latest.get("created_at"))).total_seconds()
         if seconds_since < settings.EMAIL_OTP_RESEND_COOLDOWN_SECONDS:
             raise EmailOtpRateLimited()
         if int(latest.get("resend_count", 0)) >= settings.EMAIL_OTP_MAX_RESENDS:
@@ -85,6 +99,7 @@ async def create_and_send_signup_otp(db, email: str, *, request_ip: str = "") ->
             "resend_count": resend_count,
             "used": False,
             "request_ip": request_ip,
+            "signup_metadata": signup_metadata or {},
         }
     )
 
@@ -118,9 +133,10 @@ async def verify_signup_otp(db, email: str, otp: str) -> Dict[str, Any]:
     )
     if not record or record.get("used"):
         raise EmailOtpError()
-    if record.get("expires_at") and record["expires_at"] < now:
+    expires_at = ensure_utc(record.get("expires_at"))
+    if expires_at < now:
         await db.email_otps.update_one({"_id": record["_id"]}, {"$set": {"used": True, "expired_at": now, "updated_at": now}})
-        raise EmailOtpError()
+        raise EmailOtpExpired()
     if int(record.get("attempt_count", 0)) >= settings.EMAIL_OTP_MAX_ATTEMPTS:
         raise EmailOtpRateLimited()
 
@@ -130,11 +146,9 @@ async def verify_signup_otp(db, email: str, otp: str) -> Dict[str, Any]:
         await db.email_otps.update_one({"_id": record["_id"]}, {"$inc": {"attempt_count": 1}, "$set": {"updated_at": now}})
         raise EmailOtpError()
 
-    await db.email_otps.update_one({"_id": record["_id"]}, {"$set": {"used": True, "used_at": now, "updated_at": now}})
-    result = await db.app_users.update_many(
-        {"normalized_email": normalized_email},
-        {"$set": {"email_verified": True, "signup_status": "verified", "updated_at": now}},
-    )
-    if result.matched_count == 0:
-        raise EmailOtpError()
-    return {"email": normalized_email, "email_verified": True, "signup_status": "verified"}
+    return {"email": normalized_email, "otp_id": record["_id"], "signup_metadata": record.get("signup_metadata") or {}}
+
+
+async def mark_signup_otp_used(db, otp_id: Any) -> None:
+    now = _now()
+    await db.email_otps.update_one({"_id": otp_id}, {"$set": {"used": True, "used_at": now, "updated_at": now}})

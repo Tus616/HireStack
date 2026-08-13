@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  createUserWithEmailAndPassword,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   signOut,
   browserLocalPersistence,
@@ -88,30 +88,29 @@ export function AuthProvider({ children }) {
     });
   }, [migrateLegacyCandidateSession, refreshAppUser]);
 
-  const startEmailOtp = useCallback(async () => {
-    const response = await api.post('/api/v1/auth/start-email-otp');
+  const startEmailOtp = useCallback(async (payload) => {
+    const response = await api.post('/api/v1/auth/start-email-otp', payload);
     return response.data;
   }, []);
 
-  const resendEmailOtp = useCallback(async (email) => {
-    const response = await api.post('/api/v1/auth/resend-email-otp', { email });
+  const resendEmailOtp = useCallback(async (payload) => {
+    const response = await api.post('/api/v1/auth/resend-email-otp', typeof payload === 'string' ? { email: payload } : payload);
     return response.data;
   }, []);
 
-  const verifyEmailOtp = useCallback(async (email, otp) => {
-    const response = await api.post('/api/v1/auth/verify-email-otp', { email, otp });
+  const verifyEmailOtp = useCallback(async (payload) => {
+    if (!auth) throw new Error(firebaseConfigError || 'Firebase authentication is not configured.');
+    const response = await api.post('/api/v1/auth/verify-email-otp', payload);
+    if (response.data?.custom_token) {
+      await signInWithCustomToken(auth, response.data.custom_token);
+    }
     await refreshAppUser();
     return response.data;
-  }, [refreshAppUser]);
+  }, [firebaseConfigError, refreshAppUser]);
 
   const login = useCallback(async (email, password) => {
     if (!auth) throw new Error(firebaseConfigError || 'Firebase authentication is not configured.');
     await signInWithEmailAndPassword(auth, email, password);
-  }, []);
-
-  const register = useCallback(async (email, password) => {
-    if (!auth) throw new Error(firebaseConfigError || 'Firebase authentication is not configured.');
-    await createUserWithEmailAndPassword(auth, email, password);
   }, []);
 
   const loginWithGoogle = useCallback(async () => {
@@ -147,7 +146,6 @@ export function AuthProvider({ children }) {
     isFirebaseConfigured,
     firebaseConfigError,
     login,
-    register,
     loginWithGoogle,
     resetPassword,
     logout,
@@ -157,7 +155,7 @@ export function AuthProvider({ children }) {
     verifyEmailOtp,
     migrateLegacyCandidateSession,
     skipLegacyMigration,
-  }), [firebaseUser, appUser, loading, migrationStatus, pendingLegacyMigration, migrationError, login, register, loginWithGoogle, resetPassword, logout, refreshAppUser, startEmailOtp, resendEmailOtp, verifyEmailOtp, migrateLegacyCandidateSession, skipLegacyMigration]);
+  }), [firebaseUser, appUser, loading, migrationStatus, pendingLegacyMigration, migrationError, login, loginWithGoogle, resetPassword, logout, refreshAppUser, startEmailOtp, resendEmailOtp, verifyEmailOtp, migrateLegacyCandidateSession, skipLegacyMigration]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

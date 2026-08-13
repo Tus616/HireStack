@@ -88,6 +88,53 @@ class FirebaseAuthService:
         except ValueError:
             raise FirebaseAuthError()
 
+    def email_exists(self, email: str) -> bool:
+        self.initialize()
+        try:
+            auth.get_user_by_email(email)
+            return True
+        except auth.UserNotFoundError:
+            return False
+        except firebase_exceptions.FirebaseError:
+            logger.error("Firebase email lookup failed due to service error.")
+            raise FirebaseAuthUnavailable()
+
+    def create_email_password_user(self, *, email: str, password: str, display_name: Optional[str] = None):
+        self.initialize()
+        try:
+            return auth.create_user(
+                email=email,
+                password=password,
+                display_name=display_name,
+                email_verified=True,
+                disabled=False,
+            )
+        except auth.EmailAlreadyExistsError:
+            raise FirebaseAuthError()
+        except firebase_exceptions.FirebaseError:
+            logger.error("Firebase user creation failed due to service error.")
+            raise FirebaseAuthUnavailable()
+        except ValueError:
+            raise FirebaseAuthError()
+
+    def create_custom_token(self, uid: str) -> str:
+        self.initialize()
+        try:
+            token = auth.create_custom_token(uid)
+            return token.decode("utf-8") if isinstance(token, bytes) else token
+        except firebase_exceptions.FirebaseError:
+            logger.error("Firebase custom token creation failed due to service error.")
+            raise FirebaseAuthUnavailable()
+
+    def delete_user(self, uid: str) -> None:
+        self.initialize()
+        try:
+            auth.delete_user(uid)
+        except auth.UserNotFoundError:
+            return
+        except firebase_exceptions.FirebaseError:
+            logger.error("Firebase rollback delete failed due to service error.")
+
     @staticmethod
     def _principal_from_claims(claims: Dict[str, Any]) -> AuthenticatedPrincipal:
         uid = claims.get("uid") or claims.get("sub")

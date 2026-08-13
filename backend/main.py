@@ -13,7 +13,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form, Depends, BackgroundTasks, Query, Header, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from bson import ObjectId
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 from typing import Dict, Any, List, Optional
 from urllib.parse import quote, urlencode
 
@@ -51,9 +51,11 @@ from backend.services.project_storage import (
 from backend.services.email_otp import (
     EmailOtpError,
     create_and_send_signup_otp,
+    mark_signup_otp_used,
     normalize_email,
     verify_signup_otp,
 )
+from backend.services.firebase_auth import FirebaseAuthError, FirebaseAuthUnavailable, firebase_auth_service
 from backend.services.pending_resume_evaluations import (
     PendingEvaluationAlreadyUsed,
     PendingEvaluationError,
@@ -346,11 +348,17 @@ class HrRegistrationRequest(BaseModel):
 
 
 class EmailOtpRequest(BaseModel):
-    email: str = Field(..., min_length=3, max_length=254)
+    email: EmailStr
+    role: Optional[str] = Field(default="candidate", max_length=20)
+    display_name: Optional[str] = Field(default=None, max_length=120)
+    full_name: Optional[str] = Field(default=None, max_length=120)
+    company: Optional[str] = Field(default=None, max_length=160)
+    title: Optional[str] = Field(default=None, max_length=120)
 
 
 class VerifyEmailOtpRequest(EmailOtpRequest):
     otp: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
+    password: str = Field(..., min_length=6, max_length=128)
 
 
 class EmailOtpPublicResponse(BaseModel):
@@ -361,6 +369,7 @@ class EmailOtpPublicResponse(BaseModel):
     cooldown_seconds: Optional[int] = None
     email_verified: bool = False
     signup_status: str = "pending_verification"
+    custom_token: Optional[str] = None
 
 class ChatRequest(BaseModel):
     session_id: str
@@ -1178,26 +1187,30 @@ def _otp_http_error(exc: EmailOtpError) -> HTTPException:
 
 @app.post(f"{settings.API_V1_STR}/auth/start-email-otp", response_model=EmailOtpPublicResponse, tags=["Authentication"])
 async def start_email_otp(
+    payload: EmailOtpRequest,
     request: Request,
-    current_user: AuthenticatedPrincipal = Depends(get_authenticated_user),
 ):
-    if not current_user.email:
+    email = normalize_email(payload.email)
+    if not email:
         raise safe_error(status.HTTP_400_BAD_REQUEST, "EMAIL_REQUIRED", "A valid email is required.")
     try:
         db_service.require_ready()
-        await db_service.db.app_users.update_one(
-            {"firebase_uid": current_user.uid},
-            {
-                "$set": {
-                    "email_verified": False,
-                    "signup_status": "pending_verification",
-                    "updated_at": datetime.now(timezone.utc),
-                }
-            },
-        )
+        if await db_service.app_user_email_exists(email) or firebase_auth_service.email_exists(email):
+            raise safe_error(status.HTTP_409_CONFLICT, "ACCOUNT_EXISTS", "An account already exists for this email.")
+        safe_role = payload.role if payload.role in {"candidate", "hr"} else "candidate"
+        if safe_role == "hr" and settings.firebase_hr_emails and email not in settings.firebase_hr_emails:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This email is not authorized for HR registration.")
+        signup_metadata = {
+            "role": safe_role,
+            "display_name": (payload.display_name or payload.full_name or "").strip(),
+            "full_name": (payload.full_name or payload.display_name or "").strip(),
+            "company": (payload.company or "").strip(),
+            "title": (payload.title or "").strip(),
+        }
         result = await create_and_send_signup_otp(
             db_service.db,
-            current_user.email,
+            email,
+            signup_metadata=signup_metadata,
             request_ip=request.client.host if request.client else "",
         )
         return EmailOtpPublicResponse(
@@ -1209,27 +1222,32 @@ async def start_email_otp(
         )
     except EmailOtpError as exc:
         raise _otp_http_error(exc)
+    except FirebaseAuthUnavailable as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.public_detail)
+    except FirebaseAuthError:
+        raise safe_error(status.HTTP_409_CONFLICT, "ACCOUNT_EXISTS", "An account already exists for this email.")
 
 
 @app.post(f"{settings.API_V1_STR}/auth/resend-email-otp", response_model=EmailOtpPublicResponse, tags=["Authentication"])
 async def resend_email_otp(payload: EmailOtpRequest, request: Request):
-    db_service.require_ready()
-    email = normalize_email(payload.email)
-    user_doc = await db_service.db.app_users.find_one({"normalized_email": email}) if db_service.db is not None else None
-    if not user_doc:
-        return EmailOtpPublicResponse(success=True, email=email, message="If the account exists, a verification code was sent.")
-    if user_doc.get("email_verified"):
-        return EmailOtpPublicResponse(
-            success=True,
-            email=email,
-            email_verified=True,
-            signup_status="verified",
-            message="Email is already verified.",
-        )
     try:
+        db_service.require_ready()
+        email = normalize_email(payload.email)
+        if await db_service.app_user_email_exists(email) or firebase_auth_service.email_exists(email):
+            raise safe_error(status.HTTP_409_CONFLICT, "ACCOUNT_EXISTS", "An account already exists for this email.")
+        safe_role = payload.role if payload.role in {"candidate", "hr"} else "candidate"
+        if safe_role == "hr" and settings.firebase_hr_emails and email not in settings.firebase_hr_emails:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This email is not authorized for HR registration.")
         result = await create_and_send_signup_otp(
             db_service.db,
             email,
+            signup_metadata={
+                "role": safe_role,
+                "display_name": (payload.display_name or payload.full_name or "").strip(),
+                "full_name": (payload.full_name or payload.display_name or "").strip(),
+                "company": (payload.company or "").strip(),
+                "title": (payload.title or "").strip(),
+            },
             request_ip=request.client.host if request.client else "",
         )
         return EmailOtpPublicResponse(
@@ -1241,16 +1259,62 @@ async def resend_email_otp(payload: EmailOtpRequest, request: Request):
         )
     except EmailOtpError as exc:
         raise _otp_http_error(exc)
+    except FirebaseAuthUnavailable as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.public_detail)
 
 
 @app.post(f"{settings.API_V1_STR}/auth/verify-email-otp", response_model=EmailOtpPublicResponse, tags=["Authentication"])
 async def verify_email_otp(payload: VerifyEmailOtpRequest):
     try:
         db_service.require_ready()
-        result = await verify_signup_otp(db_service.db, payload.email, payload.otp)
-        return EmailOtpPublicResponse(success=True, message="Email verified.", **result)
+        email = normalize_email(payload.email)
+        otp_result = await verify_signup_otp(db_service.db, email, payload.otp)
+        if await db_service.app_user_email_exists(email) or firebase_auth_service.email_exists(email):
+            raise safe_error(status.HTTP_409_CONFLICT, "ACCOUNT_EXISTS", "An account already exists for this email.")
+        metadata = otp_result.get("signup_metadata") or {}
+        role = payload.role if payload.role in {"candidate", "hr"} else metadata.get("role", "candidate")
+        role = role if role in {"candidate", "hr"} else "candidate"
+        if role == "hr" and settings.firebase_hr_emails and email not in settings.firebase_hr_emails:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This email is not authorized for HR registration.")
+        display_name = (payload.display_name or payload.full_name or metadata.get("display_name") or metadata.get("full_name") or "").strip()
+        firebase_user = firebase_auth_service.create_email_password_user(
+            email=email,
+            password=payload.password,
+            display_name=display_name or None,
+        )
+        try:
+            await db_service.create_app_user_after_email_otp(
+                firebase_uid=firebase_user.uid,
+                email=email,
+                display_name=display_name or email,
+                role=role,
+                hr_profile={
+                    "full_name": (payload.full_name or metadata.get("full_name") or display_name).strip(),
+                    "company": (payload.company or metadata.get("company") or "").strip(),
+                    "title": (payload.title or metadata.get("title") or "").strip(),
+                } if role == "hr" else None,
+            )
+        except Exception:
+            firebase_auth_service.delete_user(firebase_user.uid)
+            raise
+        await mark_signup_otp_used(db_service.db, otp_result["otp_id"])
+        custom_token = firebase_auth_service.create_custom_token(firebase_user.uid)
+        return EmailOtpPublicResponse(
+            success=True,
+            email=email,
+            email_verified=True,
+            signup_status="active",
+            custom_token=custom_token,
+            message="Email verified.",
+        )
     except EmailOtpError as exc:
         raise _otp_http_error(exc)
+    except FirebaseAuthUnavailable as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.public_detail)
+    except FirebaseAuthError:
+        raise safe_error(status.HTTP_409_CONFLICT, "ACCOUNT_EXISTS", "An account already exists for this email.")
+    except ValueError:
+        raise safe_error(status.HTTP_409_CONFLICT, "ACCOUNT_EXISTS", "An account already exists for this email.")
 
 
 @app.post(f"{settings.API_V1_STR}/auth/hr/register", response_model=AuthenticatedUserPublic, tags=["Authentication"])

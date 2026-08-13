@@ -5,11 +5,19 @@ from unittest.mock import patch
 
 from backend.services.email_otp import (
     EmailOtpError,
+    EmailOtpExpired,
     EmailOtpRateLimited,
-    OTP_PURPOSE,
     create_and_send_signup_otp,
+    mark_signup_otp_used,
     verify_signup_otp,
 )
+from backend.config import settings
+
+
+def sort_value(value):
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
 
 class FakeResult:
@@ -25,7 +33,7 @@ class FakeCollection:
         matches = [doc for doc in self.docs if all(doc.get(key) == value for key, value in query.items())]
         if sort:
             key, direction = sort[0]
-            matches.sort(key=lambda item: item.get(key), reverse=direction < 0)
+            matches.sort(key=lambda item: sort_value(item.get(key)), reverse=direction < 0)
         return matches[0] if matches else None
 
     async def insert_one(self, doc):
@@ -60,22 +68,21 @@ class FakeCollection:
 class FakeDb:
     def __init__(self):
         self.email_otps = FakeCollection()
-        self.app_users = FakeCollection([{"normalized_email": "user@example.com", "email_verified": False}])
 
 
 class EmailOtpServiceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_correct_otp_marks_user_verified_and_record_used(self):
+    async def test_correct_otp_returns_temp_record_without_creating_or_verifying_user(self):
         db = FakeDb()
         with patch("backend.services.email_otp.generate_otp", return_value="123456"), patch(
             "backend.services.email_otp.send_transactional_email", return_value={"status": "delivered"}
         ):
-            await create_and_send_signup_otp(db, "User@Example.com")
+            await create_and_send_signup_otp(db, "User@Example.com", signup_metadata={"role": "candidate"})
 
         result = await verify_signup_otp(db, "user@example.com", "123456")
 
-        self.assertTrue(result["email_verified"])
-        self.assertTrue(db.app_users.docs[0]["email_verified"])
-        self.assertTrue(db.email_otps.docs[0]["used"])
+        self.assertEqual(result["email"], "user@example.com")
+        self.assertEqual(result["signup_metadata"]["role"], "candidate")
+        self.assertFalse(db.email_otps.docs[0]["used"])
         self.assertNotIn("123456", db.email_otps.docs[0].values())
 
     async def test_wrong_otp_increments_attempt_count(self):
@@ -89,7 +96,6 @@ class EmailOtpServiceTests(unittest.IsolatedAsyncioTestCase):
             await verify_signup_otp(db, "user@example.com", "000000")
 
         self.assertEqual(db.email_otps.docs[0]["attempt_count"], 1)
-        self.assertFalse(db.app_users.docs[0]["email_verified"])
 
     async def test_expired_otp_is_rejected_and_consumed(self):
         db = FakeDb()
@@ -99,7 +105,7 @@ class EmailOtpServiceTests(unittest.IsolatedAsyncioTestCase):
             await create_and_send_signup_otp(db, "user@example.com")
         db.email_otps.docs[0]["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
 
-        with self.assertRaises(EmailOtpError):
+        with self.assertRaises(EmailOtpExpired):
             await verify_signup_otp(db, "user@example.com", "123456")
 
         self.assertTrue(db.email_otps.docs[0]["used"])
@@ -110,7 +116,8 @@ class EmailOtpServiceTests(unittest.IsolatedAsyncioTestCase):
             "backend.services.email_otp.send_transactional_email", return_value={"status": "delivered"}
         ):
             await create_and_send_signup_otp(db, "user@example.com")
-        await verify_signup_otp(db, "user@example.com", "123456")
+        result = await verify_signup_otp(db, "user@example.com", "123456")
+        await mark_signup_otp_used(db, result["otp_id"])
 
         with self.assertRaises(EmailOtpError):
             await verify_signup_otp(db, "user@example.com", "123456")
@@ -123,6 +130,47 @@ class EmailOtpServiceTests(unittest.IsolatedAsyncioTestCase):
             await create_and_send_signup_otp(db, "user@example.com")
             with self.assertRaises(EmailOtpRateLimited):
                 await create_and_send_signup_otp(db, "user@example.com")
+
+    async def test_attempt_limit_is_enforced(self):
+        db = FakeDb()
+        with patch("backend.services.email_otp.generate_otp", return_value="123456"), patch(
+            "backend.services.email_otp.send_transactional_email", return_value={"status": "delivered"}
+        ):
+            await create_and_send_signup_otp(db, "user@example.com")
+        db.email_otps.docs[0]["attempt_count"] = settings.EMAIL_OTP_MAX_ATTEMPTS
+
+        with self.assertRaises(EmailOtpRateLimited):
+            await verify_signup_otp(db, "user@example.com", "000000")
+
+    async def test_resend_invalidates_previous_otp_and_latest_code_wins(self):
+        db = FakeDb()
+        with patch("backend.services.email_otp.generate_otp", side_effect=["111111", "222222"]), patch(
+            "backend.services.email_otp.send_transactional_email", return_value={"status": "delivered"}
+        ):
+            await create_and_send_signup_otp(db, "user@example.com")
+            db.email_otps.docs[0]["created_at"] = datetime.now(timezone.utc) - timedelta(seconds=settings.EMAIL_OTP_RESEND_COOLDOWN_SECONDS + 1)
+            await create_and_send_signup_otp(db, "user@example.com")
+
+        self.assertTrue(db.email_otps.docs[0]["used"])
+        self.assertFalse(db.email_otps.docs[1]["used"])
+        with self.assertRaises(EmailOtpError):
+            await verify_signup_otp(db, "user@example.com", "111111")
+        result = await verify_signup_otp(db, "user@example.com", "222222")
+        self.assertEqual(result["otp_id"], "id-2")
+
+    async def test_timezone_naive_created_at_and_expires_at_do_not_crash(self):
+        db = FakeDb()
+        with patch("backend.services.email_otp.generate_otp", side_effect=["123456", "654321"]), patch(
+            "backend.services.email_otp.send_transactional_email", return_value={"status": "delivered"}
+        ):
+            await create_and_send_signup_otp(db, "user@example.com")
+            db.email_otps.docs[0]["created_at"] = (datetime.now(timezone.utc) - timedelta(seconds=settings.EMAIL_OTP_RESEND_COOLDOWN_SECONDS + 1)).replace(tzinfo=None)
+            db.email_otps.docs[0]["expires_at"] = (datetime.now(timezone.utc) + timedelta(seconds=60)).replace(tzinfo=None)
+            await create_and_send_signup_otp(db, "user@example.com")
+            db.email_otps.docs[1]["expires_at"] = (datetime.now(timezone.utc) + timedelta(seconds=60)).replace(tzinfo=None)
+
+        result = await verify_signup_otp(db, "user@example.com", "654321")
+        self.assertEqual(result["email"], "user@example.com")
 
 
 if __name__ == "__main__":

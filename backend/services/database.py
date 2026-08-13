@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlsplit
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo.errors import ConfigurationError, InvalidURI, OperationFailure, PyMongoError, ServerSelectionTimeoutError
+from pymongo.errors import ConfigurationError, DuplicateKeyError, InvalidURI, OperationFailure, PyMongoError, ServerSelectionTimeoutError
 from bson import ObjectId
 from backend.config import settings
 from backend.models import (
@@ -512,6 +512,51 @@ class DatabaseService:
         doc["id"] = str(doc["_id"])
         return AppUser(**doc)
 
+    async def app_user_email_exists(self, email: str) -> bool:
+        self.require_ready()
+        normalized_email = email.lower() if email else ""
+        return bool(await self.db.app_users.find_one({"normalized_email": normalized_email}, {"_id": 1}))
+
+    async def create_app_user_after_email_otp(
+        self,
+        *,
+        firebase_uid: str,
+        email: str,
+        display_name: Optional[str],
+        role: str = "candidate",
+        hr_profile: Optional[Dict[str, Any]] = None,
+    ) -> AppUser:
+        self.require_ready()
+        now = datetime.now(timezone.utc)
+        normalized_email = email.lower() if email else None
+        if await self.db.app_users.find_one({"$or": [{"firebase_uid": firebase_uid}, {"normalized_email": normalized_email}]}):
+            raise ValueError("Account already exists.")
+        safe_role = role if role in {"candidate", "hr", "admin"} else "candidate"
+        user = AppUser(
+            firebase_uid=firebase_uid,
+            email=email,
+            normalized_email=normalized_email,
+            display_name=display_name or normalized_email,
+            role=safe_role,
+            email_verified=True,
+            signup_status="active",
+            auth_provider="password",
+            created_at=now,
+            updated_at=now,
+            last_login_at=now,
+            onboarding_completed=bool(safe_role in {"hr", "admin"}),
+        )
+        data = user.model_dump(exclude={"id"})
+        if hr_profile:
+            data["hr_profile"] = hr_profile
+        try:
+            result = await self.db.app_users.insert_one(data)
+            user.id = str(result.inserted_id)
+            return user
+        except DuplicateKeyError as exc:
+            logger.info("Post-OTP app user creation hit duplicate key.")
+            raise ValueError("Account already exists.") from exc
+
     async def sync_app_user(self, principal: AuthenticatedPrincipal) -> AppUser:
         self.require_ready()
         now = datetime.now(timezone.utc)
@@ -538,7 +583,7 @@ class DatabaseService:
                 "display_name": display_name,
                 "photo_url": photo_url,
                 "email_verified": email_verified,
-                "signup_status": "verified" if email_verified else existing.get("signup_status", "pending_verification"),
+                "signup_status": "active" if email_verified else existing.get("signup_status", "pending_verification"),
                 "auth_provider": principal.provider,
                 "last_login_at": now,
                 "updated_at": now,
@@ -558,16 +603,26 @@ class DatabaseService:
             photo_url=principal.photo_url,
             role=role,
             email_verified=provider_verified,
-            signup_status="verified" if provider_verified else "pending_verification",
+            signup_status="active" if provider_verified else "pending_verification",
             auth_provider=principal.provider,
             created_at=now,
             updated_at=now,
             last_login_at=now,
         )
         data = user.model_dump(exclude={"id"})
-        result = await self.db.app_users.insert_one(data)
-        user.id = str(result.inserted_id)
-        return user
+        try:
+            result = await self.db.app_users.insert_one(data)
+            user.id = str(result.inserted_id)
+            return user
+        except DuplicateKeyError:
+            logger.info("App user sync hit duplicate key; loading existing app user.")
+            existing = await self.db.app_users.find_one({"firebase_uid": principal.uid})
+            if not existing and normalized_email:
+                existing = await self.db.app_users.find_one({"normalized_email": normalized_email})
+            if not existing:
+                raise
+            existing["id"] = str(existing["_id"])
+            return AppUser(**existing)
 
     def resolve_initial_role(self, principal: AuthenticatedPrincipal) -> str:
         claim_role = principal.firebase_claims.get("role") or principal.role
@@ -592,7 +647,7 @@ class DatabaseService:
             "photo_url": principal.photo_url,
             "role": role,
             "email_verified": bool(principal.email_verified and principal.provider in {"google.com", "oidc.google"}),
-            "signup_status": "verified" if bool(principal.email_verified and principal.provider in {"google.com", "oidc.google"}) else "pending_verification",
+            "signup_status": "active" if bool(principal.email_verified and principal.provider in {"google.com", "oidc.google"}) else "pending_verification",
             "auth_provider": principal.provider,
             "last_login_at": now,
             "updated_at": now,

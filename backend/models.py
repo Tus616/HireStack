@@ -113,8 +113,6 @@ class CandidateAccountInfoPublic(BaseModel):
     email_verified: bool = False
     phone_verified: bool = False
     signup_status: str = "pending_verification"
-    phone_verified: bool = False
-    signup_status: str = "pending_verification"
     auth_provider: Optional[str] = None
     created_at: Optional[datetime] = None
 

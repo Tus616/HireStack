@@ -77,6 +77,24 @@ class FirebaseAuthEndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["detail"], "Missing bearer token.")
 
+    def test_cors_preflight_allows_local_frontend(self):
+        response = TestClient(app).options(
+            "/api/v1/auth/me",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "http://localhost:5173")
+
+    def test_cors_headers_apply_to_auth_error_response(self):
+        response = TestClient(app).get("/api/v1/auth/me", headers={"Origin": "http://localhost:5173"})
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "http://localhost:5173")
+
     def test_invalid_firebase_token_does_not_expose_raw_error_or_token(self):
         class SensitiveFirebaseAuthError(FirebaseAuthError):
             public_detail = "Invalid authentication credentials."

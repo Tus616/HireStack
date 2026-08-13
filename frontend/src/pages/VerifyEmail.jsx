@@ -17,7 +17,9 @@ function friendlyOtpError(error) {
   const code = typeof detail === 'object' && detail !== null ? detail.code : '';
   if (code === 'OTP_RATE_LIMITED') return 'Please wait before requesting or trying another code.';
   if (code === 'OTP_DELIVERY_FAILED') return 'Verification email could not be sent. Try again later.';
-  if (code === 'OTP_INVALID') return 'Enter the latest valid 6-digit code.';
+  if (code === 'OTP_EXPIRED') return 'Verification code expired';
+  if (code === 'OTP_INVALID') return 'Invalid verification code';
+  if (code === 'ACCOUNT_EXISTS') return 'An account already exists for this email.';
   return 'Verification failed. Please try again.';
 }
 
@@ -25,7 +27,8 @@ export default function VerifyEmail() {
   const { firebaseUser, user, loading, refreshAppUser, resendEmailOtp, verifyEmailOtp, logout } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const email = useMemo(() => location.state?.email || user?.email || firebaseUser?.email || '', [firebaseUser?.email, location.state?.email, user?.email]);
+  const signup = location.state?.signup || null;
+  const email = useMemo(() => signup?.email || location.state?.email || user?.email || firebaseUser?.email || '', [firebaseUser?.email, location.state?.email, signup?.email, user?.email]);
   const returnTo = useMemo(() => location.state?.returnTo || (user?.role === 'hr' ? '/hr' : '/candidate/settings?onboarding=1&section=profile'), [location.state?.returnTo, user?.role]);
   const [otp, setOtp] = useState('');
   const [secondsLeft, setSecondsLeft] = useState(300);
@@ -35,8 +38,8 @@ export default function VerifyEmail() {
   const [notice, setNotice] = useState('Verification code sent. Check your inbox.');
 
   useEffect(() => {
-    if (!loading && !firebaseUser) navigate('/login', { replace: true });
-  }, [firebaseUser, loading, navigate]);
+    if (!loading && !email) navigate('/login', { replace: true });
+  }, [email, loading, navigate]);
 
   useEffect(() => {
     const interval = window.setInterval(() => {
@@ -59,7 +62,11 @@ export default function VerifyEmail() {
     }
     setBusy('verify');
     try {
-      await verifyEmailOtp(email, otp);
+      if (!signup?.password) {
+        setError('Please restart signup to complete verification.');
+        return;
+      }
+      await verifyEmailOtp({ ...signup, email, otp });
       await refreshAppUser();
       navigate(returnTo, { replace: true });
     } catch (requestError) {
@@ -74,7 +81,7 @@ export default function VerifyEmail() {
     setNotice('');
     setBusy('resend');
     try {
-      const result = await resendEmailOtp(email);
+      const result = await resendEmailOtp(signup || { email });
       setSecondsLeft(300);
       setCooldown(result.cooldown_seconds || 60);
       setNotice(result.message || 'Verification code sent.');
@@ -99,7 +106,7 @@ export default function VerifyEmail() {
             </div>
             <MailCheck className="mx-auto mb-4 h-9 w-9 text-brand-300" />
             <h1 className="mb-2 text-2xl font-bold text-white">Verify your email</h1>
-            <p className="text-sm text-zinc-400">Enter the code sent to {maskEmail(email)}.</p>
+            <p className="text-sm text-zinc-400">We sent a 6-digit verification code to {maskEmail(email)}.</p>
           </div>
 
           {notice && <div className="mb-5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-center text-sm text-emerald-300">{notice}</div>}

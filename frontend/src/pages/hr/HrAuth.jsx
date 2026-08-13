@@ -25,12 +25,14 @@ function friendlyHrAuthError(error) {
   if (code.includes('popup-closed-by-user')) return 'Google sign-in was closed before it finished.';
   if (code.includes('popup-blocked')) return 'Google sign-in popup was blocked. Allow popups for this site and retry.';
   if (code.includes('account-exists-with-different-credential')) return 'An account already exists with another sign-in method. Use that method first.';
+  if (code.includes('unauthorized-domain')) return 'This domain is not authorized for Firebase sign-in.';
   if (code.includes('network-request-failed')) return 'Authentication network request failed. Check your connection and Firebase configuration, then retry.';
   if (code.includes('operation-not-allowed')) return 'Google sign-in is not enabled for this Firebase project.';
   if (code.includes('weak-password')) return 'Choose a stronger password.';
   if (code.includes('email-already-in-use')) return 'An account already exists for this email.';
-  if (error?.response?.data?.detail?.code === 'OTP_DELIVERY_FAILED') return 'Account created, but the verification email could not be sent. Try resending the OTP.';
+  if (error?.response?.data?.detail?.code === 'OTP_DELIVERY_FAILED') return 'Verification email could not be sent. Try resending the OTP.';
   if (error?.response?.data?.detail?.code === 'OTP_RATE_LIMITED') return 'Please wait before requesting another verification code.';
+  if (error?.response?.data?.detail?.code === 'ACCOUNT_EXISTS') return 'An account already exists for this email.';
   return 'Authentication failed. Please try again.';
 }
 
@@ -56,7 +58,7 @@ export default function HrAuth({ mode = 'login' }) {
   });
   const [loading, setLoading] = useState('');
   const [error, setError] = useState('');
-  const { login, register, loginWithGoogle, refreshAppUser, startEmailOtp, isFirebaseConfigured, firebaseConfigError } = useAuth();
+  const { login, loginWithGoogle, refreshAppUser, startEmailOtp, isFirebaseConfigured, firebaseConfigError } = useAuth();
   const navigate = useNavigate();
 
   const registerHrProfile = async () => {
@@ -103,10 +105,29 @@ export default function HrAuth({ mode = 'login' }) {
     setLoading('password');
     try {
       if (isSignup) {
-        await register(form.email, form.password);
-        await registerHrProfile();
-        await startEmailOtp();
-        navigate('/verify-email', { replace: true, state: { email: form.email, returnTo: '/hr/settings?section=profile' } });
+        await startEmailOtp({
+          email: form.email,
+          role: 'hr',
+          full_name: form.fullName.trim(),
+          display_name: form.fullName.trim(),
+          company: form.company.trim(),
+          title: form.title.trim(),
+        });
+        navigate('/verify-email', {
+          replace: true,
+          state: {
+            signup: {
+              email: form.email,
+              password: form.password,
+              role: 'hr',
+              full_name: form.fullName.trim(),
+              display_name: form.fullName.trim(),
+              company: form.company.trim(),
+              title: form.title.trim(),
+            },
+            returnTo: '/hr/settings?section=profile',
+          },
+        });
         return;
       } else {
         await login(form.email, form.password);

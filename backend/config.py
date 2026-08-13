@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""
     SMTP_FROM_EMAIL: str = ""
     SMTP_USE_TLS: bool = True
+    EMAIL_PROVIDER_HTTP_URL: str = ""
+    EMAIL_PROVIDER_API_KEY: str = ""
+    EMAIL_PROVIDER_FROM_EMAIL: str = ""
 
     # Gemini API Keys (rotated on quota exhaustion)
     GEMINI_API_KEY_1: str = ""
