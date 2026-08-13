@@ -10,13 +10,14 @@ class AuthenticatedPrincipal(BaseModel):
     uid: str
     email: Optional[EmailStr] = None
     email_verified: bool = False
+    phone_verified: bool = False
+    signup_status: str = "pending_verification"
     display_name: Optional[str] = None
     photo_url: Optional[str] = None
     role: UserRole = "candidate"
     provider: Optional[str] = None
     firebase_claims: Dict[str, Any] = Field(default_factory=dict, exclude=True)
     onboarding_completed: bool = False
-
 
 class AppUser(BaseModel):
     id: Optional[str] = None
@@ -29,10 +30,6 @@ class AppUser(BaseModel):
     email_verified: bool = False
     phone_verified: bool = False
     signup_status: str = "pending_verification"
-    phone_verified: bool = False
-    signup_status: str = "pending_verification"
-    phone_verified: bool = False
-    signup_status: str = "pending_verification"
     auth_provider: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -40,7 +37,6 @@ class AppUser(BaseModel):
     is_active: bool = True
     legacy_candidate_session_ids: List[str] = Field(default_factory=list)
     onboarding_completed: bool = False
-
 
 class AuthenticatedUserPublic(BaseModel):
     uid: str
